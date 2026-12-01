@@ -23,26 +23,34 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: "opt-inkling"
+track: "ft-inkling"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks:
+  - modal
+  - baseten
+  - nebius
+  - openrouter
+  - firecrawl
+  - lovable
+  - white-circle
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fused Triton kernels for Inkling-2 SoftcappedSwiGLU, Block/Message Attention Residuals, ShortConvs, and Frozen Expert GEMM"
+title: "synHalo1: Public Trellis Quantization + QAH/TQ-KV + Surgical MoE Excision + Full-Param SDPG/SDPO Multi-Domain RLVR for Inkling-2-Mini"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Replaces eager multi-pass PyTorch implementations in Inkling-2 and Inkling-2-Mini (inkling2_loop) with
-  fused Triton forward/backward kernels: (1) fused SoftcappedSwiGLU (halo/kernels/fused_glu.py) eliminating
-  the ~4.4 GiB/1k-token FP32 expert activation bottleneck on both EP1 and multi-GPU EP; (2) fused streaming
-  BlockAttentionResidual and Inkling2LoopMessageAttentionResidual (halo/kernels/block_residual.py);
-  (3) document-isolated fused Static and Dynamic ShortConvolution avoiding host-syncing crossing_taps and
-  5D dynamic-window materialization (halo/kernels/short_conv.py); and (4) opt-in tile-decoded Triton grouped
-  GEMM for frozen NVFP4/MXFP8 expert banks (halo/kernels/lowp/frozen_grouped_gemm.py), plus distributed kernel
-  warmup wiring in whole_model.py. Hardware benchmark points will be populated once measured on Hopper/Blackwell.
+  Unified full-parameter (non-LoRA) post-training system for thinkingmachines/Inkling-2-Mini built on Halo:
+  (1) fused Inkling-2 Triton kernels (SoftcappedSwiGLU, Block/Message Residual, ShortConv, FrozenGroupedGEMM);
+  (2) 100%-public Exact-RD 8-state Trellis quantization + TurboQuant KV (glob8_k4_v3_pk8) + QAH healing runtime
+  (posttrain/trellis/, posttrain/trellis_runtime.py) with 32 cross-proved Lean 4.36 theorems (lean/);
+  (3) causal MoE interpretability & surgical lecturing-expert excision with router preservation and Core Code/Tool/Real-Harm
+  expert freezing + Frontend-to-SciPaper donor repurposing (posttrain/excision/);
+  (4) unified multi-domain verifiable RLVR + Online SDPG/SDPO stack (posttrain/rlvr/ + posttrain/research_envs/:
+  PatchGuard, SynRL-Suite [RSIE, SLCI-public, GeoTraffic, TSFM-PiT], 66 DS/Algo/Systems, 18 5-lang InterfaceBench modules,
+  CompCoding/RepoSWE, WritingDegradationProbe + Prose FKL rehearsal) and HaloLens Lovable demo (lovable-app/).
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it

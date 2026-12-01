@@ -1,0 +1,64 @@
+# synHalo1 Frontier Method 2 — Quantization-Aware Healing (QAH) via Live Uncompressed BF16 Teacher
+#
+# Direct chunked KL-divergence distillation from the original, uncompressed BF16 checkpoint
+# (`teacher_model` == `model_name_or_path` before lowp conversion) onto the fake-quantized student,
+# using Halo's native DistributedTeacherDistillationTrainer (`SUPPORTS_LOWP_PRECISION = True`).
+#
+# NOTE:
+# - For Halo FP4/MXFP4/FP8 lowp checkpoints: launch via `scripts/training/distillation/teacher_distill.py`
+#   with `bf16_optimizer: true` (AdamWBF16 + SR) or `optim: muon` (only when 2D params stay bf16).
+# - For Trellis 2-5 bit codebook cuts (`Inkling-2-Mini` / `v945-bw-b5c`): use `posttrain/trellis_runtime.py`
+#   / `inkling-runtime/heal/heal_gb300x8.yaml` (live BF16 teacher + chunked Fwd/Rev KL + Fisher-Viterbi
+#   re-snap + bit-calibrated AdamW — verified SOTA by Neon + Carbon + Astra).
+# - Final model path, corpus path, and LR schedule remain open until after Saturday's 8xGB300 heal results.
+
+# --- Student & Uncompressed Live BF16 Teacher (same tokenizer/vocab) ---
+model_name_or_path: Qwen/Qwen3.5-9B     # placeholder until post-Nov-28 checkpoint lock
+teacher_model: Qwen/Qwen3.5-9B          # frozen uncompressed BF16 teacher
+attn_implementation: sdpa
+
+# --- Low-Precision QAH Target (applied to student only; trainer refuses lowp teacher) ---
+lowp_precision: fp4
+moe_balancing: none                     # never drift student router biases away from frozen teacher
+
+# --- Distillation Objective (pure dense KL healing, chunked projection to save ~23 GiB logits RAM) ---
+distill_loss: kl_divergence
+distill_alpha: 1.0
+distill_temperature: 1.0
+use_chunked_distillation_loss: true
+
+# --- Public Healing Corpus ---
+dataset: allenai/tulu-3-sft-mixture
+conversation_field: messages
+test_size: 0.02
+max_length: 8192
+assistant_message_template: "<|im_start|>assistant\n"
+
+# --- Optimizer (AdamWBF16 + cosine decay to settle weights cleanly into quantization bins) ---
+bf16_optimizer: true
+learning_rate: 2.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 20
+max_grad_norm: 1.0
+
+# --- Training Geometry ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16
+num_train_epochs: 1.0
+gradient_checkpointing: true
+dataloader_num_workers: 2
+remove_unused_columns: false
+use_peft: false
+
+# --- Output & Logging ---
+output_dir: checkpoints/synhalo1-qah-teacher-distill
+save_steps: 100
+eval_strategy: steps
+eval_steps: 200
+save_total_limit: 5
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none

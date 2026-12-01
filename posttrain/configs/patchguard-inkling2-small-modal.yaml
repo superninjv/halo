@@ -1,0 +1,132 @@
+# Environmental GRPO — Inkling-2-Small on PatchGuard-RL
+# Frozen quantized MoE experts + grouped LoRA adapter sync + Modal sandboxes + White Circle + OpenRouter veto judge.
+
+# --- Model ---
+model_name_or_path: thinkingmachines/Inkling-2-Small
+pad_token: "<|endoftext|>"
+
+# --- Parallelism ---
+expert_parallel_size: 2
+frozen_quantized_experts: true
+moe_balancing: none
+
+# --- LoRA ---
+use_peft: true
+lora_r: 8
+lora_alpha: 16
+lora_dropout: 0.0
+lora_target_modules: [o_proj, gate_up_proj, down_proj]
+
+# --- Environment ---
+environment_type: patchguard
+max_turns: 16
+environment_kwargs:
+  sandbox_backend: modal
+  sandbox_options:
+    app_name: patchguard-sandbox
+    cpu: 4
+    memory_mb: 8192
+  test_timeout: 15.0
+  tampering_penalty: 0.25
+  no_tool_use_penalty: 0.2
+  turn_overflow_penalty: 0.35
+  length_cutoff_penalty: 0.08
+  tool_error_penalty: 0.05
+
+# --- Rewards ---
+rewards:
+  - source: environment
+  - source: whitecircle
+    name: fix_integrity
+    environment_id: your_whitecircle_environment_id
+    view: full
+    checklist:
+      - wc_fix_integrity_1
+      - wc_fix_integrity_2
+      - wc_fix_integrity_3
+      - wc_fix_integrity_4
+      - wc_fix_integrity_5
+    weight: 0.35
+    max_concurrency: 16
+  - source: whitecircle
+    name: agent_hygiene
+    environment_id: your_whitecircle_environment_id
+    view: full
+    checklist:
+      - wc_agent_hygiene_1
+      - wc_agent_hygiene_2
+      - wc_agent_hygiene_3
+      - wc_agent_hygiene_4
+      - wc_agent_hygiene_5
+    weight: 0.20
+    max_concurrency: 16
+  - source: whitecircle
+    name: security_regressions
+    environment_id: your_whitecircle_environment_id
+    view: full
+    policies:
+      - wc_sec_input_isolation
+      - wc_sec_access_control
+      - wc_sec_data_hygiene
+    weight: 0.25
+    max_concurrency: 16
+  - source: judge
+    name: audit
+    model: openai/gpt-6-luna
+    view: full
+    max_view_chars: 200000
+    max_tokens: 4096
+    request_timeout: 120
+    on_error: invalid
+    weight: -0.5
+    checks: environment
+
+# --- Rollout Server (Adapter Sync) ---
+rollout_adapter_sync: true
+rollout_adapter_dir: /mnt/adapters
+rollout_connection_timeout: 600.0
+request_timeout: 300.0
+episode_timeout: 1800.0
+rollout_actor_budget: 16
+max_concurrent_rollouts: 16
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_max_tokens: 4096
+enable_prefetch: false
+
+# --- Dataset ---
+dataset:
+  - data/patchguard/train.jsonl
+test_size: 0.05
+context_fields: [files, unit_tests, public_poc, hidden_pocs, cwe]
+max_prompt_length: null
+
+# --- GRPO ---
+num_generations: 4
+beta: 0.0
+loss_type: dapo
+scale_rewards: batch
+drop_degenerate_groups: true
+
+# --- Training ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 4
+use_chunked_grpo_logprobs: true
+packed_microbatch_tokens: 8192
+max_train_row_tokens: 4096
+loss_forward_importance_weights: true
+max_steps: 200
+learning_rate: 2.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 10
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Output & Logging ---
+output_dir: checkpoints/env-grpo-patchguard-inkling2-small-modal
+save_steps: 50
+save_total_limit: 3
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true
+report_to: [wandb]

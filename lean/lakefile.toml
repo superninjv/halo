@@ -1,0 +1,9 @@
+name = "synhalo"
+defaultTargets = ["SynHalo", "synhalo-diffcheck"]
+
+[[lean_lib]]
+name = "SynHalo"
+
+[[lean_exe]]
+name = "synhalo-diffcheck"
+root = "SynHalo.DiffCheck"

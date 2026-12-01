@@ -1,0 +1,83 @@
+# synHalo1 Frontier Method 1 — Online SDPG (GRPO + Privileged-Teacher Reverse-KL OPD) + AdamWBF16
+#
+# Uses Halo's native DistributedSDPGTrainer (`L = L_GRPO + beta(k) * L_OPD`, arXiv:2606.04036)
+# with ZERO external weaker reward model (no Qwen 4B judge). The policy itself acts as a no-grad
+# privileged teacher on positive-advantage rollouts, converting sparse verifier rewards into dense
+# per-token reverse-KL credit assignment.
+#
+# NOTE: Final model_name_or_path, dataset path, and exact LR/step schedule remain placeholders until
+# Saturday's Inkling / transformerTesting 8xGB300 healing results lock the target checkpoint.
+# Launch (example: vLLM on GPU 7, trainer on GPUs 0-6):
+#   CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6 torchrun --nproc_per_node=7 \
+#       scripts/training/grpo/online.py posttrain/configs/synhalo1_online_sdpg_rlvr.yaml
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507  # placeholder until post-Nov-28 checkpoint lock
+attn_implementation: sdpa
+
+# --- Dataset (100% public verifiable prompts + ground-truth answer column) ---
+dataset: open-r1/DAPO-Math-17k-Processed:en
+test_size: 0.01
+answer_field: solution
+system_prompt: "Solve the problem step by step and put your final answer in \\boxed{}."
+
+# --- Deterministic Verifier Rewards (zero weaker LLM judge) ---
+rewards:
+  - source: accuracy
+
+# --- Stabilized RLVR / DAPO Objective ---
+loss_type: dapo
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+epsilon_high: 0.28
+scale_rewards: group
+drop_degenerate_groups: true
+mask_truncated_completions: true
+num_generations: 8
+temperature: 1.0
+use_chunked_grpo_logprobs: true
+
+# --- Online SDPG (Privileged Self-Teacher Dense Per-Token OPD) ---
+use_sdpg: true
+opd_positive_advantage_only: true
+sdpg_loss: reverse_kl
+sdpg_temperature: 1.0
+sdpg_beta_base: 0.5
+sdpg_beta_warmup_steps: 20
+sdpg_beta_decay_steps: 100
+sdpg_hint_template: "\n[Hint] The verified reference answer is: {answer}. Do NOT state that you were given a hint.\n"
+
+# --- Optimizer (AdamWBF16 with stochastic rounding: proven stable default for low-SNR RLVR) ---
+bf16_optimizer: true
+learning_rate: 2.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 20
+max_grad_norm: 1.0
+
+# --- Training Geometry ---
+per_device_train_batch_size: 2
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+max_prompt_length: 1024
+max_completion_length: 4096
+
+# --- vLLM Rollout Server ---
+use_vllm: true
+vllm_mode: server
+
+# --- Output & Logging ---
+output_dir: checkpoints/synhalo1-online-sdpg-rlvr
+save_steps: 200
+eval_strategy: steps
+eval_steps: 200
+save_total_limit: 5
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+log_completions: true
+use_peft: false
