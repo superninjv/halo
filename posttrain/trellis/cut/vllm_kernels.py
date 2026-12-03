@@ -447,7 +447,12 @@ def _rel_attn_varlen_kernel(
     l_i = tl.zeros([BLOCK_M], tl.float32)
     acc = tl.zeros([BLOCK_M, D], tl.float32)
 
-    for n in range(n_lo, n_hi):
+    # Split the key-tile loop at n_split so Triton's SM90 software pipeliner sees two branchless
+    # loops instead of a conditional tl.load inside an scf.if (avoids Triton 3.1.0 pipeliner
+    # "operation scheduled before its operands" while still skipping bias loads when dist >= E).
+    n_split = tl.maximum(n_lo, tl.minimum(n_hi, tl.maximum(pos_lo - E + 1, 0) // BLOCK_N))
+
+    for n in range(n_lo, n_split):
         keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
         key_valid = keys < doc_len
         kv_tok = (doc_start + tl.where(key_valid, keys, 0)).to(tl.int64)
@@ -463,12 +468,42 @@ def _rel_attn_varlen_kernel(
         visible = (dist >= 0) & key_valid[None, :] & row_valid[:, None]
         if WINDOW > 0:
             visible &= dist < WINDOW
-        # Skip relative-bias HBM loads whenever every (query, key) pair in this tile has dist >= E.
-        if n * BLOCK_N + BLOCK_N > pos_lo - E + 1:
-            in_extent = visible & (dist < E)
-            dist_safe = tl.where(in_extent, dist, 0)
-            bias = tl.load(bias_row_base[:, None] + dist_safe, mask=in_extent, other=0.0)
-            s += bias.to(tl.float32) * _LOG2E
+        s = tl.where(visible, s, float("-inf"))
+
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        alpha = tl.exp2(m_i - m_safe)
+        p = tl.exp2(s - m_safe[:, None])
+        l_i = l_i * alpha + tl.sum(p, 1)
+
+        v = tl.load(
+            v_head_base + kv_tok[:, None] * stride_v_t + offs_d[None, :],
+            mask=key_valid[:, None],
+            other=0.0,
+        )
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
+        m_i = m_new
+
+    for n in range(n_split, n_hi):
+        keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
+        key_valid = keys < doc_len
+        kv_tok = (doc_start + tl.where(key_valid, keys, 0)).to(tl.int64)
+
+        k_t = tl.load(
+            k_head_base + kv_tok[None, :] * stride_k_t + offs_d[:, None],
+            mask=key_valid[None, :],
+            other=0.0,
+        )
+        s = tl.dot(q, k_t) * qk_scale
+
+        dist = local_tok[:, None] - keys[None, :]
+        visible = (dist >= 0) & key_valid[None, :] & row_valid[:, None]
+        if WINDOW > 0:
+            visible &= dist < WINDOW
+        in_extent = visible & (dist < E)
+        dist_safe = tl.where(in_extent, dist, 0)
+        bias = tl.load(bias_row_base[:, None] + dist_safe, mask=in_extent, other=0.0)
+        s += bias.to(tl.float32) * _LOG2E
         s = tl.where(visible, s, float("-inf"))
 
         m_new = tl.maximum(m_i, tl.max(s, 1))
@@ -1237,3 +1272,413 @@ def trellis_viterbi_block(
         STATE_BITS=state_bits,
         num_warps=4,
     )
+
+
+# ----------------------------------------------------------------------------------------
+# 7. Fused upper-triangular grouped SYRK for streaming MoE Hessian accumulation
+# ----------------------------------------------------------------------------------------
+
+# Maximum temporary FP32 pre-scaled row-chunk buffer (~1.28 GiB: 1 chunk for <=16K micro-batches,
+# automatically chunked for 32K+ single-doc micro-batches with zero host syncs).
+_SYRK_MAX_SCRATCH_BYTES = 1280 * 1024 * 1024
+
+
+def _device_max_smem_bytes(device: torch.device) -> int:
+    if device.type == "cuda" and not _is_rocm():
+        props = torch.cuda.get_device_properties(device)
+        return int(getattr(props, "shared_memory_per_block_optin", 65536))
+    return 65536
+
+
+def _default_grouped_syrk_cfg(
+    device: torch.device,
+    d: int,
+    num_experts: int,
+) -> tuple[int, int, int, int]:
+    """Return (BLOCK_D, BLOCK_K, num_warps, num_stages) bounded by device opt-in shared memory."""
+    del num_experts
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        bd = min(32, max(16, triton.next_power_of_2(d)))
+        return bd, 16, 4, 1
+    if d < 64:
+        return max(16, triton.next_power_of_2(d)), 32, 4, 2
+    if _is_rocm():
+        return 64, 32, 4, 2
+    if d >= 1024 and d % 128 == 0:
+        ns = 3 if _device_max_smem_bytes(device) >= 100_000 else 2
+        return 128, 32, 8, ns
+    return 64, 32, 4, 3
+
+
+@triton.jit
+def _gather_scale_rna_kernel(
+    X,
+    Scale,
+    Perm,
+    Out,
+    row0,
+    chunk_rows,
+    stride_x,
+    stride_out,
+    D: tl.constexpr,
+    TOPK: tl.constexpr,
+    GATHER: tl.constexpr,
+    ROUND_TF32: tl.constexpr,
+    D_ALIGNED: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Gather (optional), scale in FP32, and apply exact RNA TF32 rounding into a contiguous chunk.
+
+    Matches cuBLAS TF32 `cvt.rna.tf32.f32` operand rounding (preserving Inf/NaN) while eliminating
+    scattered per-tile gathers inside the upper-triangle SYRK K-loop.
+    """
+    r_local = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+    c = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
+    r_mask = r_local < chunk_rows
+    rows = (tl.zeros((), dtype=tl.int64) + row0) + r_local.to(tl.int64)
+    rows_safe = tl.where(r_mask, rows, 0)
+    if D_ALIGNED:
+        c_safe = c.to(tl.int64)
+        mask2d = r_mask[:, None]
+    else:
+        c_mask = c < D
+        c_safe = tl.where(c_mask, c, 0).to(tl.int64)
+        mask2d = r_mask[:, None] & c_mask[None, :]
+
+    w = tl.load(Scale + rows_safe, mask=r_mask, other=0.0).to(tl.float32)
+    if GATHER:
+        src = tl.load(Perm + rows_safe, mask=r_mask, other=0).to(tl.int64) // TOPK
+    else:
+        src = rows_safe
+    sx = tl.zeros((), dtype=tl.int64) + stride_x
+    so = tl.zeros((), dtype=tl.int64) + stride_out
+    v = tl.load(X + src[:, None] * sx + c_safe[None, :], mask=mask2d, other=0.0).to(tl.float32)
+    v = v * w[:, None]
+    if ROUND_TF32:
+        u = v.to(tl.uint32, bitcast=True)
+        is_special = (u & 0x7F800000) == 0x7F800000
+        u_rna = tl.where(is_special, u, (u + 0x1000) & 0xFFFFE000)
+        v = u_rna.to(tl.float32, bitcast=True)
+    tl.store(Out + r_local.to(tl.int64)[:, None] * so + c_safe[None, :], v, mask=mask2d)
+
+
+@triton.jit
+def _grouped_syrk_triu_kernel(
+    Xs,
+    Offsets,
+    Out,
+    row0,
+    row1,
+    stride_x,
+    stride_out,
+    D: tl.constexpr,
+    N_TILES: tl.constexpr,
+    ACCUMULATE: tl.constexpr,
+    D_ALIGNED: tl.constexpr,
+    INPUT_PRECISION: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Compute per-expert Gram upper triangle over pre-scaled contiguous row chunk [row0, row1).
+
+    Each program owns one unique (upper-triangle tile, expert) pair, achieving full 128-bit
+    vectorized cp.async loads when D_ALIGNED, zero atomics, and exact torch.triu_indices(D, D) order.
+    """
+    t_idx = tl.program_id(0)
+    expert = tl.program_id(1)
+
+    r0 = tl.zeros((), dtype=tl.int64) + row0
+    r1 = tl.zeros((), dtype=tl.int64) + row1
+    start = tl.maximum(tl.load(Offsets + expert).to(tl.int64), r0)
+    end = tl.minimum(tl.load(Offsets + expert + 1).to(tl.int64), r1)
+    m_e = tl.maximum(end - start, 0).to(tl.int32)
+    if ACCUMULATE:
+        if m_e <= 0:
+            return
+
+    # Exact integer bijection from 1D upper-triangle tile index t_idx in [0, N_TILES*(N_TILES+1)//2)
+    # to (ti, tj) with 0 <= ti <= tj < N_TILES (zero floating-point sqrt).
+    if N_TILES % 2 == 0:
+        p = t_idx // (N_TILES + 1)
+        q = t_idx % (N_TILES + 1)
+        upper = q < (N_TILES - p)
+        ti = tl.where(upper, p, N_TILES - 1 - p)
+        tj = tl.where(upper, p + q, q - 1)
+    else:
+        p = t_idx // N_TILES
+        q = t_idx % N_TILES
+        upper = q < (N_TILES - p)
+        ti = tl.where(upper, p, N_TILES - p)
+        tj = tl.where(upper, p + q, q)
+
+    ci = ti * BLOCK_D + tl.arange(0, BLOCK_D)
+    cj = tj * BLOCK_D + tl.arange(0, BLOCK_D)
+    if D_ALIGNED:
+        ci_safe = ci.to(tl.int64)
+        cj_safe = cj.to(tl.int64)
+    else:
+        ci_mask = ci < D
+        cj_mask = cj < D
+        ci_safe = tl.where(ci_mask, ci, 0).to(tl.int64)
+        cj_safe = tl.where(cj_mask, cj, 0).to(tl.int64)
+
+    sx = tl.zeros((), dtype=tl.int64) + stride_x
+    ks = tl.arange(0, BLOCK_K).to(tl.int64)
+    local_start = start - r0
+    acc = tl.zeros((BLOCK_D, BLOCK_D), dtype=tl.float32)
+
+    if ti == tj:
+        a_ptrs = Xs + (local_start + ks[None, :]) * sx + ci_safe[:, None]
+        for k0 in range(0, m_e, BLOCK_K):
+            k_mask = (k0 + ks) < m_e
+            if D_ALIGNED:
+                a_t = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
+            else:
+                a_t = tl.load(a_ptrs, mask=ci_mask[:, None] & k_mask[None, :], other=0.0)
+            acc = tl.dot(a_t, tl.trans(a_t), acc, input_precision=INPUT_PRECISION)
+            a_ptrs += BLOCK_K * sx
+        acc = 0.5 * (acc + tl.trans(acc))
+    else:
+        a_ptrs = Xs + (local_start + ks[None, :]) * sx + ci_safe[:, None]
+        b_ptrs = Xs + (local_start + ks[:, None]) * sx + cj_safe[None, :]
+        for k0 in range(0, m_e, BLOCK_K):
+            k_mask = (k0 + ks) < m_e
+            if D_ALIGNED:
+                a_t = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
+                b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
+            else:
+                a_t = tl.load(a_ptrs, mask=ci_mask[:, None] & k_mask[None, :], other=0.0)
+                b = tl.load(b_ptrs, mask=k_mask[:, None] & cj_mask[None, :], other=0.0)
+            acc = tl.dot(a_t, b, acc, input_precision=INPUT_PRECISION)
+            a_ptrs += BLOCK_K * sx
+            b_ptrs += BLOCK_K * sx
+
+    # Row-major packed upper-triangle offset matching torch.triu_indices(D, D):
+    # idx(r, c) = r * (2*D - 1 - r) // 2 + c  for 0 <= r <= c < D.
+    d64 = tl.zeros((), dtype=tl.int64) + D
+    row_base = (ci_safe * (2 * d64 - 1 - ci_safe)) // 2
+    if D_ALIGNED:
+        triu_mask = ci[:, None] <= cj[None, :]
+    else:
+        triu_mask = (ci[:, None] <= cj[None, :]) & ci_mask[:, None] & cj_mask[None, :]
+    out_idx = tl.where(triu_mask, row_base[:, None] + cj_safe[None, :], 0)
+    out_ptrs = Out + expert.to(tl.int64) * (tl.zeros((), dtype=tl.int64) + stride_out) + out_idx
+    if ACCUMULATE:
+        acc = acc + tl.load(out_ptrs, mask=triu_mask, other=0.0)
+    tl.store(out_ptrs, acc, mask=triu_mask)
+
+
+def grouped_syrk_triu(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    perm: torch.Tensor,
+    offsets: torch.Tensor,
+    topk: int,
+    gather: bool,
+    out: torch.Tensor | None = None,
+    accumulate: bool = False,
+    allow_tf32: bool = True,
+    block_d: int | None = None,
+    block_k: int | None = None,
+    num_warps: int | None = None,
+    num_stages: int | None = None,
+    validate_indices: bool = False,
+    max_scratch_bytes: int = _SYRK_MAX_SCRATCH_BYTES,
+) -> torch.Tensor:
+    """Accumulate per-expert weighted Gram upper triangles into `[E, D*(D+1)//2]` FP32.
+
+    Computes for each expert `e` with sorted rows `[offsets[e], offsets[e + 1])`:
+      - `gather=True`:  `X_e[k] = x[perm[s + k] // topk].float() * scale[s + k]`
+      - `gather=False`: `X_e[k] = x[s + k].float() * scale[s + k]`
+      `out[e] (+)= triu(0.5 * (X_e.T @ X_e + (X_e.T @ X_e).T))` in `torch.triu_indices(D, D)` order.
+
+    Applies explicit RNA TF32 rounding matching cuBLAS `cvt.rna.tf32.f32` when `allow_tf32=True`,
+    uses zero host syncs (`offsets` stays on GPU), and caps temporary scratch to `max_scratch_bytes`.
+    Pass `validate_indices=True` in diagnostics/tests to validate offset monotonicity and row bounds.
+    """
+    _valid_float = (torch.float16, torch.bfloat16, torch.float32)
+    _valid_idx = (torch.int32, torch.int64)
+    if x.ndim != 2 or x.dtype not in _valid_float:
+        raise ValueError(f"grouped_syrk_triu expects 2D fp16/bf16/fp32 x, got {x.dtype} shape={tuple(x.shape)}")
+    if scale.ndim != 1 or scale.dtype not in _valid_float or scale.device != x.device:
+        raise ValueError(
+            f"grouped_syrk_triu expects 1D fp16/bf16/fp32 scale on {x.device}, "
+            f"got {scale.dtype} shape={tuple(scale.shape)} on {scale.device}"
+        )
+    if offsets.ndim != 1 or offsets.shape[0] < 1 or offsets.dtype not in _valid_idx or offsets.device != x.device:
+        raise ValueError(
+            f"grouped_syrk_triu expects 1D int32/int64 offsets[E+1] on {x.device}, "
+            f"got {offsets.dtype} shape={tuple(offsets.shape)} on {offsets.device}"
+        )
+    if scale.numel() >= (1 << 31):
+        raise ValueError(f"grouped_syrk_triu scale length {scale.numel()} exceeds int32 loop bound")
+    if gather:
+        if topk <= 0:
+            raise ValueError(f"grouped_syrk_triu requires topk > 0 when gather=True, got {topk}")
+        if perm.ndim != 1 or perm.shape[0] != scale.shape[0] or perm.dtype not in _valid_idx or perm.device != x.device:
+            raise ValueError(
+                f"grouped_syrk_triu perm must be 1D int32/int64 matching scale {tuple(scale.shape)} on {x.device}, "
+                f"got {perm.dtype} {tuple(perm.shape)} on {perm.device}"
+            )
+    elif x.shape[0] != scale.shape[0]:
+        raise ValueError(
+            f"grouped_syrk_triu x rows {x.shape[0]} must match scale length {scale.shape[0]} when gather=False"
+        )
+
+    num_experts = offsets.shape[0] - 1
+    if num_experts > 65535:
+        raise ValueError(f"grouped_syrk_triu num_experts={num_experts} exceeds CUDA grid.y limit 65535")
+    d = x.shape[1]
+    triu_len = d * (d + 1) // 2
+    if out is None:
+        out = torch.zeros((num_experts, triu_len), dtype=torch.float32, device=x.device)
+        accumulate = False
+    else:
+        if (
+            out.ndim != 2
+            or out.shape != (num_experts, triu_len)
+            or out.dtype != torch.float32
+            or not out.is_contiguous()
+            or out.device != x.device
+        ):
+            raise ValueError(
+                f"grouped_syrk_triu out must be contiguous float32 {(num_experts, triu_len)} on {x.device}, "
+                f"got {out.dtype} {tuple(out.shape)} contiguous={out.is_contiguous()} on {out.device}"
+            )
+
+    if num_experts == 0 or d == 0:
+        return out
+    if scale.numel() == 0:
+        if not accumulate:
+            out.zero_()
+        return out
+    if x.shape[0] == 0:
+        raise ValueError("grouped_syrk_triu received empty x with non-empty scale")
+
+    if validate_indices:
+        off_v = offsets.to(torch.int64)
+        if int(off_v[0].item()) != 0 or int(off_v[-1].item()) != scale.numel():
+            raise ValueError(
+                f"grouped_syrk_triu invalid offsets endpoints: start={int(off_v[0].item())}, "
+                f"end={int(off_v[-1].item())}, expected scale_len={scale.numel()}"
+            )
+        if bool((off_v[1:] < off_v[:-1]).any().item()):
+            raise ValueError("grouped_syrk_triu offsets must be non-decreasing")
+        if gather:
+            src_v = perm.to(torch.int64) // topk
+            if bool(((src_v < 0) | (src_v >= x.shape[0])).any().item()):
+                raise ValueError(f"grouped_syrk_triu gathered row index out of bounds [0, {x.shape[0]})")
+
+    if x.stride(1) != 1:
+        x = x.contiguous()
+    scale_c = scale.contiguous()
+    offsets_c = offsets.contiguous()
+    perm_c = perm.contiguous() if gather else offsets_c
+
+    use_triton = x.is_cuda or (
+        os.environ.get("TRITON_INTERPRET") == "1"
+        and type(_grouped_syrk_triu_kernel).__name__ == "InterpretedFunction"
+        and type(_gather_scale_rna_kernel).__name__ == "InterpretedFunction"
+    )
+    if not use_triton:
+        off_cpu = offsets_c.tolist()
+        triu_r, triu_c = torch.triu_indices(d, d, device=x.device)
+        for e in range(num_experts):
+            s, end = off_cpu[e], off_cpu[e + 1]
+            if s >= end:
+                if not accumulate:
+                    out[e].zero_()
+                continue
+            if gather:
+                src = perm_c[s:end].long() // topk
+                xs = x[src].float() * scale_c[s:end, None].float()
+            else:
+                xs = x[s:end].float() * scale_c[s:end, None].float()
+            gram = xs.T @ xs
+            gram = 0.5 * (gram + gram.T)
+            triu_vals = gram[triu_r, triu_c]
+            if accumulate:
+                out[e].add_(triu_vals)
+            else:
+                out[e].copy_(triu_vals)
+        return out
+
+    def_bd, def_bk, def_nw, def_ns = _default_grouped_syrk_cfg(x.device, d, num_experts)
+    bd = def_bd if block_d is None else int(block_d)
+    bk = def_bk if block_k is None else int(block_k)
+    nw = def_nw if num_warps is None else int(num_warps)
+    ns = def_ns if num_stages is None else int(num_stages)
+    if bd not in (16, 32, 64, 128):
+        raise ValueError(f"grouped_syrk_triu block_d must be in (16, 32, 64, 128), got {bd}")
+    if bk not in (16, 32, 64):
+        raise ValueError(f"grouped_syrk_triu block_k must be in (16, 32, 64), got {bk}")
+    if nw not in (1, 2, 4, 8):
+        raise ValueError(f"grouped_syrk_triu num_warps must be in (1, 2, 4, 8), got {nw}")
+    if ns not in (1, 2, 3, 4):
+        raise ValueError(f"grouped_syrk_triu num_stages must be in (1, 2, 3, 4), got {ns}")
+    max_smem = _device_max_smem_bytes(x.device)
+    est_smem = 2 * bd * bk * 4 * ns
+    if est_smem > max_smem:
+        raise ValueError(
+            f"grouped_syrk_triu tile config (bd={bd}, bk={bk}, ns={ns}) exceeds device smem budget ({est_smem} B > {max_smem} B)"
+        )
+
+    n_tiles = triton.cdiv(d, bd)
+    num_triu_tiles = n_tiles * (n_tiles + 1) // 2
+    can_tf32 = allow_tf32 and (not _is_rocm()) and (
+        (not x.is_cuda) or (torch.cuda.get_device_capability(x.device)[0] >= 8)
+    )
+    input_precision = "tf32" if can_tf32 else "ieee"
+
+    m_total = scale_c.shape[0]
+    if max_scratch_bytes <= 0:
+        raise ValueError(f"grouped_syrk_triu max_scratch_bytes must be > 0, got {max_scratch_bytes}")
+    m_chunk = max(1, max_scratch_bytes // max(d * 4, 1))
+    g_block_r = 32
+    g_block_d = 128 if d >= 128 else max(16, triton.next_power_of_2(d))
+
+    first = True
+    for r0 in range(0, m_total, m_chunk):
+        r1 = min(r0 + m_chunk, m_total)
+        cr = r1 - r0
+        xs_chunk = torch.empty((cr, d), dtype=torch.float32, device=x.device)
+        _gather_scale_rna_kernel[(triton.cdiv(cr, g_block_r), triton.cdiv(d, g_block_d))](
+            x,
+            scale_c,
+            perm_c,
+            xs_chunk,
+            r0,
+            cr,
+            x.stride(0),
+            xs_chunk.stride(0),
+            D=d,
+            TOPK=topk if gather else 1,
+            GATHER=gather,
+            ROUND_TF32=can_tf32,
+            D_ALIGNED=(d % g_block_d == 0),
+            BLOCK_R=g_block_r,
+            BLOCK_D=g_block_d,
+            num_warps=4,
+        )
+        _grouped_syrk_triu_kernel[(num_triu_tiles, num_experts)](
+            xs_chunk,
+            offsets_c,
+            out,
+            r0,
+            r1,
+            xs_chunk.stride(0),
+            out.stride(0),
+            D=d,
+            N_TILES=n_tiles,
+            ACCUMULATE=(accumulate or not first),
+            D_ALIGNED=(d % bd == 0),
+            INPUT_PRECISION=input_precision,
+            BLOCK_D=bd,
+            BLOCK_K=bk,
+            num_warps=nw,
+            num_stages=ns,
+        )
+        del xs_chunk
+        first = False
+    return out

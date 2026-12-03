@@ -26,6 +26,11 @@ DEFAULT_RESULTS = Path(__file__).resolve().parent.parent / ".scratch" / "cut"
 POSITION_CHUNK = 128
 BLOCK_POSITIONS = 64
 
+# Inkling-2-Mini chat role / stop tokens (matches tokenizer chat_template.jinja).
+ROLE_NON_ASSISTANT_TOKENS = frozenset((200000, 200002, 200003))  # user, system, tool
+ROLE_ASSISTANT_TOKEN = 200001  # <|message_model|>
+END_SAMPLING_TOKEN = 200006  # <|content_model_end_sampling|>
+
 DEFAULT_MADE = {
     "together": False,
     "fast_products": False,
@@ -164,6 +169,31 @@ def mean_and_error(values: list[float]) -> tuple[float, float]:
     return t.mean().item(), (blks.std() / (len(blks) ** 0.5)).item()
 
 
+def assistant_target_mask(ids: list[int]) -> list[bool]:
+    """Return a boolean mask of length len(ids) - 1 where mask[pos] is True iff target
+    ids[pos + 1] is an assistant-generated token (<|message_model|> through
+    <|content_model_end_sampling|> inclusive, resetting on non-assistant role tokens
+    or immediately after <|content_model_end_sampling|>)."""
+    if len(ids) < 2:
+        return []
+    in_assistant = ids[0] == ROLE_ASSISTANT_TOKEN
+    mask: list[bool] = []
+    for tgt in ids[1:]:
+        if tgt == ROLE_ASSISTANT_TOKEN:
+            in_assistant = True
+        elif tgt in ROLE_NON_ASSISTANT_TOKENS:
+            in_assistant = False
+        mask.append(in_assistant)
+        if tgt == END_SAMPLING_TOKEN:
+            in_assistant = False
+    return mask
+
+
+def assistant_rows(docs: list[list[int]], rows: list[dict]) -> list[dict]:
+    masks = [assistant_target_mask(d) for d in docs]
+    return [r for r in rows if masks[r["document"]][r["position"]]]
+
+
 def summary(rows: list[dict]) -> dict:
     metrics = {
         "agree": [float(r["teacher_top"] == r["run_top"]) for r in rows],
@@ -274,6 +304,9 @@ def main() -> None:
                 f.write("\t".join(map(str, r.values())) + "\n")
         report["card_peak_with_comparison_gb"] = round(torch.cuda.max_memory_allocated() / 1e9, 2)
         report.update(teacher=args.teacher, **summary(rows))
+        asst = assistant_rows(docs, rows)
+        if asst:
+            report["assistant"] = summary(asst)
     (res_dir / f"{args.name}.json").write_text(json.dumps(report, indent=1) + "\n")
     print(json.dumps(report, indent=1))
 

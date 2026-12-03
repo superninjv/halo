@@ -1420,7 +1420,8 @@ def _source_records(
 ) -> Iterator[dict]:
     if not cap:
         return
-    scan_limit = max(MIN_SCAN, cap * 20)
+    mult = 150 if "eval" in getattr(source, "split_role", "") else 20
+    scan_limit = max(MIN_SCAN, cap * mult)
     items = _fixture(source, scan_limit, healing) if offline else FETCHERS[source.source_kind](source, scan_limit)
     emitted = 0
     try:

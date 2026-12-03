@@ -34,6 +34,7 @@ from cut.vllm_kernels import (
     depth_mix_fused,
     dynamic_conv_varlen_fused,
     grouped_gemm,
+    grouped_syrk_triu,
     rel_attention_varlen,
     rms_norm_bf16_fused,
     short_conv_varlen,
@@ -451,9 +452,10 @@ def experts_fast_bf16(
 
         flat_chosen = chosen.reshape(-1)
         perm = torch.argsort(flat_chosen, stable=True).to(torch.int32)
-        counts = torch.bincount(flat_chosen, minlength=num_experts)
-        offsets = torch.empty(num_experts + 1, dtype=torch.int32, device=inputs_bf16.device)
-        offsets[0] = 0
+        counts = torch.zeros(num_experts, dtype=torch.int64, device=inputs_bf16.device)
+        if flat_chosen.numel() > 0:
+            counts.scatter_add_(0, flat_chosen.long(), torch.ones_like(flat_chosen, dtype=torch.int64))
+        offsets = torch.zeros(num_experts + 1, dtype=torch.int32, device=inputs_bf16.device)
         torch.cumsum(counts, 0, out=offsets[1:])
         inv_perm = torch.empty_like(perm)
         inv_perm.scatter_(0, perm.long(), torch.arange(t * topk, dtype=torch.int32, device=inputs_bf16.device))
@@ -684,6 +686,161 @@ def _add_packed_moments_file(path: Path, tensors: dict[str, torch.Tensor]) -> No
     partial.rename(path)
 
 
+def _cgroup_avail_bytes() -> int | None:
+    """Return minimum available bytes across the process's actual cgroup hierarchy (v2 or v1).
+
+    Returns None if no finite cgroup limit applies; returns 0 (fail-closed) if a cgroup limit
+    file is present for this process's cgroup but cannot be read/parsed cleanly.
+    """
+    proc_cg = Path("/proc/self/cgroup")
+    if not proc_cg.is_file():
+        return None
+    try:
+        lines = proc_cg.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return 0
+
+    v2_rel: str | None = None
+    v1_mem_rel: str | None = None
+    if not lines:
+        return 0
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3 or not parts[0].isdigit() or not parts[2].startswith("/"):
+            return 0
+        hid, controllers, path = parts
+        if hid == "0" and controllers == "":
+            v2_rel = path.lstrip("/")
+        elif "memory" in controllers.split(","):
+            v1_mem_rel = path.lstrip("/")
+    if v2_rel is None and v1_mem_rel is None:
+        return 0
+
+    def _walk_ancestors(root: Path, rel: str) -> list[Path]:
+        dirs = [root]
+        cur = root
+        for part in Path(rel).parts:
+            if part in ("", ".", ".."):
+                continue
+            cur = cur / part
+            dirs.append(cur)
+        return dirs
+
+    min_avail: int | None = None
+    cg_root = Path("/sys/fs/cgroup")
+    if v2_rel is not None and (cg_root / "cgroup.controllers").is_file():
+        for d in _walk_ancestors(cg_root, v2_rel):
+            max_p = d / "memory.max"
+            cur_p = d / "memory.current"
+            if not max_p.is_file():
+                continue
+            try:
+                raw_max = max_p.read_text(encoding="utf-8").strip()
+                if raw_max == "max":
+                    continue
+                lim = int(raw_max)
+                used = int(cur_p.read_text(encoding="utf-8").strip())
+            except Exception:
+                return 0
+            avail = max(0, lim - used)
+            min_avail = avail if min_avail is None else min(min_avail, avail)
+
+    v1_root = Path("/sys/fs/cgroup/memory")
+    if v1_mem_rel is not None and v1_root.is_dir():
+        for d in _walk_ancestors(v1_root, v1_mem_rel):
+            max_p = d / "memory.limit_in_bytes"
+            cur_p = d / "memory.usage_in_bytes"
+            if not max_p.is_file():
+                continue
+            try:
+                lim = int(max_p.read_text(encoding="utf-8").strip())
+                if lim >= (1 << 60):
+                    continue
+                used = int(cur_p.read_text(encoding="utf-8").strip())
+            except Exception:
+                return 0
+            avail = max(0, lim - used)
+            min_avail = avail if min_avail is None else min(min_avail, avail)
+    return min_avail
+
+
+def _available_host_ram_gb() -> float:
+    """Return available host RAM in GB, respecting the process's nested cgroup v2/v1 limits."""
+    avail_bytes: int | None = None
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    avail_bytes = int(line.split()[1]) * 1024
+                    break
+        except Exception:
+            return 0.0
+    cg_avail = _cgroup_avail_bytes()
+    if cg_avail is not None:
+        avail_bytes = cg_avail if avail_bytes is None else min(avail_bytes, cg_avail)
+    return 0.0 if avail_bytes is None else avail_bytes / 1e9
+
+
+def _next_pow2(n: int) -> int:
+    return 1 if n <= 1 else (1 << (n - 1).bit_length())
+
+
+def _estimate_arena_pinned_bytes(
+    mb_token_counts: list[int],
+    hidden: int,
+    slots: int,
+    chunk_bytes: int = 512 * 1024 * 1024,
+) -> int:
+    """Exact power-of-2 slab byte count for `_PinnedBf16Arena` over one super-batch's micro-batches."""
+    total = 0
+    cur_rem = 0
+    for _ in range(slots):
+        for t_mb in mb_token_counts:
+            need = t_mb * hidden * 2
+            if need == 0:
+                continue
+            if need > cur_rem:
+                slab = max(chunk_bytes, _next_pow2(need))
+                total += slab
+                cur_rem = slab - need
+            else:
+                cur_rem -= need
+    return total
+
+
+class _PinnedBf16Arena:
+    """Slice [T, H] bf16 pinned buffers out of exact power-of-2 pinned slabs.
+
+    Eliminates PyTorch CachingHostAllocator's up-to-2x power-of-2 rounding inflation per
+    micro-batch tensor (e.g. 72 MiB [16384, 2304] -> 128 MiB) and reuses slabs across super-batches.
+    """
+
+    def __init__(self, chunk_bytes: int = 512 * 1024 * 1024):
+        self.chunk_bytes = _next_pow2(max(chunk_bytes, 2))
+        self._slabs: list[torch.Tensor] = []
+        self._cur: torch.Tensor | None = None
+        self._offset = 0
+
+    def alloc(self, rows: int, cols: int) -> torch.Tensor:
+        need = rows * cols
+        if need == 0:
+            return torch.empty((rows, cols), dtype=torch.bfloat16)
+        if self._cur is None or self._offset + need > self._cur.numel():
+            slab_bytes = max(self.chunk_bytes, _next_pow2(need * 2))
+            self._cur = torch.empty(slab_bytes // 2, dtype=torch.bfloat16, pin_memory=True)
+            self._slabs.append(self._cur)
+            self._offset = 0
+        view = self._cur[self._offset : self._offset + need].view(rows, cols)
+        self._offset += need
+        return view
+
+    def clear(self) -> None:
+        self._slabs.clear()
+        self._cur = None
+        self._offset = 0
+
+
 @torch.no_grad()
 def gather_moments_streaming(
     directory: Path,
@@ -702,9 +859,14 @@ def gather_moments_streaming(
 
     If `dense_only=True`, skips per-expert Hessian accumulation and writes ONLY
     `layerNN.attention.safetensors` (~2.6 GB total) + `final.safetensors` (42 MB) for fast
-    `cut.fit_dense` fitting. Combine with `resident=True` on >=64 GB GPUs to hold all 24
-    BF16 expert layers resident on the card (zero layer streaming reloads; ~5 min on CMP 170HX
-    or ~2 min on A100-80G/H100 for all 1.43M tokens of eval1).
+    `cut.fit_dense` fitting.
+
+    Combine with `resident=True` on >=68 GB GPUs (e.g., H100/A100-80GB/RTX PRO 6000) to hold
+    all 24 BF16 expert layers resident in GPU HBM (~50.4 GB) while accumulating one layer's
+    exact FP32 Hessians (~3.5 GB) at a time (~64 GB peak VRAM), eliminating all NVFP4 layer
+    streaming reloads across visits and super-batches. When host RAM has >=20 GB headroom above
+    super-batch states + packed moments (40.8 GB), packed moments accumulate in host RAM and are
+    written once atomically at completion instead of read-modify-writing disk on every visit.
 
     If `yaqa_weights_path` (`yaqa_tok_weights.safetensors` from `cut.yaqa gather`) is provided,
     every token at every visit is weighted by its YAQA logit-KL Fisher factor:
@@ -712,16 +874,9 @@ def gather_moments_streaming(
       - down:    w_e * sqrt(alpha_dn[visit, t])
       - attn:    sqrt(alpha_attn[visit, t])
       - final:   sqrt(alpha_final[t])
-
-    Runs layer-by-layer over super-batches (holding hidden + block states in host RAM, ~20 GB
-    at 500K tokens) and only one expert layer + its GPU Hessian accumulators (~5.5 GB VRAM)
-    at a time. Total disk written is 40.8 GB regardless of calibration token count (or ~2.6 GB
-    with `dense_only=True`).
     """
     kcfg = kcfg or KernelConfig()
     out_directory.mkdir(parents=True, exist_ok=True)
-    if resident and not dense_only:
-        raise ValueError("resident=True is supported with dense_only=True (full expert Hessian mode streams layer-by-layer)")
     yaqa_w = load_file(yaqa_weights_path) if yaqa_weights_path is not None else None
     if yaqa_w is not None:
         expected_tok = int(yaqa_w["final_sqrt_alpha"].shape[0])
@@ -740,16 +895,46 @@ def gather_moments_streaming(
             micro_batch_tokens=micro_batch_tokens,
             kcfg=kcfg,
         )
-    model = load_model(directory, cut=cut, resident=False)
+    model = load_model(directory, cut=cut, resident=resident)
+    try:
+        return _gather_moments_loop(
+            model=model,
+            documents=documents,
+            out_directory=out_directory,
+            super_batch_tokens=super_batch_tokens,
+            micro_batch_tokens=micro_batch_tokens,
+            kcfg=kcfg,
+            yaqa_w=yaqa_w,
+            yaqa_weighted=yaqa_weights_path is not None,
+            dense_only=dense_only,
+            resident=resident,
+        )
+    finally:
+        model.expert_layers.drop()
+
+
+def _gather_moments_loop(
+    *,
+    model: Model,
+    documents: list[list[int]],
+    out_directory: Path,
+    super_batch_tokens: int,
+    micro_batch_tokens: int,
+    kcfg: KernelConfig,
+    yaqa_w: dict[str, torch.Tensor] | None,
+    yaqa_weighted: bool,
+    dense_only: bool,
+    resident: bool,
+) -> dict:
     fast_w = FastWeights(model)
     config = model.config
     weights = model.weights
-    device = model.device
+    device = torch.device(model.device)
     hidden_size = config.hidden_size
     inter_size = config.expert_intermediate_size
     num_experts = config.experts
 
-    # Partition documents into super-batches bounded by super_batch_tokens so host RAM stays <25 GB.
+    # Partition documents into super-batches bounded by super_batch_tokens.
     super_batches: list[list[list[int]]] = [[]]
     sb_tokens = 0
     for doc in documents:
@@ -759,9 +944,199 @@ def gather_moments_streaming(
         super_batches[-1].append(doc)
         sb_tokens += len(doc)
 
+    max_blocks = sum(1 for l in range(config.num_layers) if config.is_block_boundary(l))
+    blocks_before_loop = sum(1 for l in range(config.loop_start) if config.is_block_boundary(l))
+    loop_blocks = (
+        sum(1 for l in range(config.loop_start, config.loop_end) if config.is_block_boundary(l))
+        if config.loop_passes > 1
+        else 0
+    )
+    peak_host_slots = (
+        max(max_blocks + 2, blocks_before_loop + 2 * loop_blocks + 4)
+        if config.loop_passes > 1
+        else (max_blocks + 2)
+    )
+    max_sb_tok = max((sum(len(d) for d in sb) for sb in super_batches), default=0)
+    est_mb_gb = (max_sb_tok * hidden_size * 2 * peak_host_slots) / 1e9
+    q_dim = config.query_heads * config.head_size
+    est_attn_gb = (config.num_layers * (3 * hidden_size * hidden_size + q_dim * q_dim) * 8) / 1e9
+    triu_gu = hidden_size * (hidden_size + 1) // 2
+    triu_dn = inter_size * (inter_size + 1) // 2
+    est_stage_gb = 0.0 if dense_only else (num_experts * (triu_gu + triu_dn) * 4) / 1e9
+    est_moments_gb = (
+        0.0
+        if dense_only
+        else (config.num_layers * num_experts * (triu_gu + triu_dn) * 4) / 1e9
+    )
+    # Precompute exact micro-batch token partitions per super-batch so host pinned arena
+    # budgeting matches CachingHostAllocator's exact power-of-2 slab sizes.
+    sb_mb_token_counts: list[list[int]] = []
+    for sb_docs in super_batches:
+        mbs_tok: list[int] = [0]
+        for doc in sb_docs:
+            if mbs_tok[-1] > 0 and mbs_tok[-1] + len(doc) > micro_batch_tokens:
+                mbs_tok.append(0)
+            mbs_tok[-1] += len(doc)
+        sb_mb_token_counts.append([t for t in mbs_tok if t > 0])
+
+    # Disk read-add-write fallback briefly holds existing file + summed copy (~2 * est_stage_gb).
+    est_disk_tmp_gb = 2.0 * est_stage_gb
+    # Exact power-of-2 slab bytes for `_PinnedBf16Arena` (512 MiB slabs) + power-of-2 moment stages.
+    est_pinned_mb_gb = (
+        max(
+            (_estimate_arena_pinned_bytes(mbs_t, hidden_size, peak_host_slots) for mbs_t in sb_mb_token_counts),
+            default=0,
+        )
+        / 1e9
+    )
+    est_pinned_stage_gb = (
+        0.0
+        if dense_only
+        else (
+            _next_pow2(max(1, num_experts * triu_gu * 4))
+            + _next_pow2(max(1, num_experts * triu_dn * 4))
+            + 3 * _next_pow2(max(1, num_experts * 8))
+        )
+        / 1e9
+    )
+    avail_ram_gb = _available_host_ram_gb()
+    min_pageable_gb = est_mb_gb + est_stage_gb + est_disk_tmp_gb
+    if avail_ram_gb <= 0.0 or avail_ram_gb < min_pageable_gb:
+        raise RuntimeError(
+            f"Insufficient or unreadable host RAM for gather_moments_streaming: available {avail_ram_gb:.1f} GB < "
+            f"minimum required {min_pageable_gb:.1f} GB (est_mb={est_mb_gb:.1f} GB, stage+tmp={est_stage_gb + est_disk_tmp_gb:.1f} GB); "
+            "lower --super-batch-tokens or use a higher-RAM host"
+        )
+    in_ram_moments = (len(super_batches) > 1 or len(model.visits) > config.num_layers) and (
+        avail_ram_gb >= est_mb_gb + est_moments_gb + est_attn_gb + est_stage_gb + 20.0
+    )
+    use_prefetch = device.type == "cuda"
+    retained_gb = (est_moments_gb + est_attn_gb) if in_ram_moments else est_disk_tmp_gb
+    pinned_states_enabled = [
+        use_prefetch and (avail_ram_gb >= est_pinned_mb_gb + retained_gb + est_pinned_stage_gb + 10.0)
+    ]
+    use_pinned_stage = (
+        use_prefetch
+        and (not dense_only)
+        and (avail_ram_gb >= est_mb_gb + retained_gb + est_pinned_stage_gb + 6.0)
+    )
+    print(
+        f"gather_moments_streaming: resident={resident}, in_ram_moments={in_ram_moments}, "
+        f"pinned_states={pinned_states_enabled[0]}, pinned_stage={use_pinned_stage} "
+        f"(avail_ram={avail_ram_gb:.1f} GB, est_mb={est_mb_gb:.1f} GB, est_pinned_mb={est_pinned_mb_gb:.1f} GB, "
+        f"est_moments={est_moments_gb:.1f} GB, est_attn={est_attn_gb:.1f} GB, "
+        f"super_batches={len(super_batches)}, tokens={sum(map(len, documents)):,})",
+        flush=True,
+    )
+
+    host_moments: dict[int, dict[str, torch.Tensor]] = {}
+    host_attn: dict[int, dict[str, torch.Tensor]] = {}
     final_moments = torch.zeros((hidden_size, hidden_size), dtype=torch.float64)
     started = time.time()
     sb_tok_offset = 0
+    exp_arange = torch.arange(num_experts, device=device, dtype=torch.int64)
+    copy_stream = torch.cuda.Stream(device=device) if use_prefetch else None
+    d2h_stream = torch.cuda.Stream(device=device) if use_prefetch else None
+    pinned_arena = _PinnedBf16Arena()
+
+    def _alloc_host_buf(t_tokens: int) -> torch.Tensor:
+        if pinned_states_enabled[0]:
+            try:
+                return pinned_arena.alloc(t_tokens, hidden_size)
+            except RuntimeError as exc:
+                pinned_states_enabled[0] = False
+                print(
+                    f"gather_moments_streaming: pin_memory allocation failed ({exc}); "
+                    "latching pinned_states=False and using pageable host buffers for remaining slots",
+                    flush=True,
+                )
+        return torch.empty((t_tokens, hidden_size), dtype=torch.bfloat16)
+
+    def _pop_or_alloc_host_buf(st: dict) -> torch.Tensor:
+        free_list = st["free_host"]
+        if free_list:
+            return free_list.pop()
+        buf = _alloc_host_buf(st["batch"].total_tokens)
+        st["all_host"].append(buf)
+        return buf
+
+    def _refresh_free_host(st: dict) -> None:
+        live_ids = {id(st["hidden"])}
+        live_ids.update(id(b) for b in st["blocks"])
+        if st["before_loop"] is not None:
+            live_ids.add(id(st["before_loop"][0]))
+            live_ids.update(id(b) for b in st["before_loop"][1])
+        if st["previous_pass"] is not None:
+            live_ids.update(id(b) for b in st["previous_pass"][0])
+            live_ids.add(id(st["previous_pass"][1]))
+        st["free_host"] = [buf for buf in st["all_host"] if id(buf) not in live_ids]
+
+    def _stage_to_device(st: dict, need_loop_msg: bool, non_blocking: bool):
+        # Stage blocks into one contiguous GPU allocation per list for low-overhead DMA,
+        # while passing plain list[Tensor] views so depth_mix_fp32 keeps exact original dispatch.
+        t_mb = st["batch"].total_tokens
+        hidden_g = st["hidden"].to(device, non_blocking=non_blocking)
+        blocks_list = st["blocks"]
+        n_blocks = len(blocks_list)
+        if n_blocks > 0:
+            blocks_buf = torch.empty((n_blocks, t_mb, hidden_size), dtype=torch.bfloat16, device=device)
+            for idx, b in enumerate(blocks_list):
+                blocks_buf[idx].copy_(b, non_blocking=non_blocking)
+            blocks_g = [blocks_buf[idx] for idx in range(n_blocks)]
+        else:
+            blocks_buf = None
+            blocks_g = []
+        prev_b_buf = None
+        prev_b_g = None
+        prev_h_g = None
+        if need_loop_msg:
+            prev_list, prev_h_cpu = st["previous_pass"]
+            n_prev = len(prev_list)
+            if n_prev > 0:
+                prev_b_buf = torch.empty((n_prev, t_mb, hidden_size), dtype=torch.bfloat16, device=device)
+                for idx, b in enumerate(prev_list):
+                    prev_b_buf[idx].copy_(b, non_blocking=non_blocking)
+                prev_b_g = [prev_b_buf[idx] for idx in range(n_prev)]
+            else:
+                prev_b_g = []
+            prev_h_g = prev_h_cpu.to(device, non_blocking=non_blocking)
+        return hidden_g, blocks_g, blocks_buf, prev_b_g, prev_b_buf, prev_h_g
+
+    h_gu_triu: torch.Tensor | None = None
+    h_dn_triu: torch.Tensor | None = None
+    tok_counts: torch.Tensor | None = None
+    w_sum: torch.Tensor | None = None
+    w2_sum: torch.Tensor | None = None
+    gu_stage: torch.Tensor | None = None
+    dn_stage: torch.Tensor | None = None
+    tok_stage: torch.Tensor | None = None
+    w_stage: torch.Tensor | None = None
+    w2_stage: torch.Tensor | None = None
+    if not dense_only:
+        h_gu_triu = torch.zeros((num_experts, triu_gu), dtype=torch.float32, device=device)
+        h_dn_triu = torch.zeros((num_experts, triu_dn), dtype=torch.float32, device=device)
+        tok_counts = torch.zeros(num_experts, dtype=torch.float64, device=device)
+        w_sum = torch.zeros(num_experts, dtype=torch.float64, device=device)
+        w2_sum = torch.zeros(num_experts, dtype=torch.float64, device=device)
+        if use_pinned_stage:
+            try:
+                gu_stage = torch.empty((num_experts, triu_gu), dtype=torch.float32, pin_memory=True)
+                dn_stage = torch.empty((num_experts, triu_dn), dtype=torch.float32, pin_memory=True)
+                tok_stage = torch.empty(num_experts, dtype=torch.float64, pin_memory=True)
+                w_stage = torch.empty(num_experts, dtype=torch.float64, pin_memory=True)
+                w2_stage = torch.empty(num_experts, dtype=torch.float64, pin_memory=True)
+            except RuntimeError as exc:
+                print(
+                    f"gather_moments_streaming: pinned moment stage allocation failed ({exc}); using pageable stage",
+                    flush=True,
+                )
+                gu_stage = dn_stage = tok_stage = w_stage = w2_stage = None
+        if gu_stage is None:
+            gu_stage = torch.empty((num_experts, triu_gu), dtype=torch.float32)
+            dn_stage = torch.empty((num_experts, triu_dn), dtype=torch.float32)
+            tok_stage = torch.empty(num_experts, dtype=torch.float64)
+            w_stage = torch.empty(num_experts, dtype=torch.float64)
+            w2_stage = torch.empty(num_experts, dtype=torch.float64)
 
     for sb_idx, sb_docs in enumerate(super_batches):
         # Pack super-batch into micro-batches of <= micro_batch_tokens for GPU execution.
@@ -774,21 +1149,26 @@ def gather_moments_streaming(
             micro_batches[-1].append(doc)
             mb_tokens += len(doc)
 
-        # Build host-side state per micro-batch: hidden [T, H] bf16 and blocks list of [T, H] bf16.
+        # Build pinned host-side state pool per micro-batch: hidden [T, H] bf16 and blocks list.
         table = weights["embed.weight"]
         mb_states = []
         mb_tok_cursor = sb_tok_offset
         for mb_docs in micro_batches:
             batch = PackedBatch(mb_docs, config, device, kcfg)
             rows = table[batch.token_ids.to(table.device)].to(device)
-            h0 = rms_norm_bf16(rows, weights["embed_norm.weight"], config.rms_norm_epsilon).cpu()
+            h0_gpu = rms_norm_bf16(rows, weights["embed_norm.weight"], config.rms_norm_epsilon)
+            h0_cpu = _alloc_host_buf(batch.total_tokens)
+            h0_cpu.copy_(h0_gpu, non_blocking=False)
+            del rows, h0_gpu
             mb_states.append(
                 {
                     "batch": batch,
-                    "hidden": h0,
+                    "hidden": h0_cpu,
                     "blocks": [],
                     "before_loop": None,
                     "previous_pass": None,
+                    "all_host": [h0_cpu],
+                    "free_host": [],
                     "tok_start": mb_tok_cursor,
                     "tok_end": mb_tok_cursor + batch.total_tokens,
                 }
@@ -796,23 +1176,63 @@ def gather_moments_streaming(
             mb_tok_cursor += batch.total_tokens
         sb_tok_offset = mb_tok_cursor
 
+        # Budget 2-slot H2D/D2H prefetch ring against ACTUAL longest micro-batch (incl. long single docs)
+        # and both recurrent block sets so prefetch never causes an OOM spike on 40/80/96 GB cards.
+        sb_prefetch = use_prefetch
+        if sb_prefetch and mb_states:
+            max_mb_tok = max(st["batch"].total_tokens for st in mb_states)
+            max_staged_tensors = max_blocks + (loop_blocks + 1 if config.loop_passes > 1 else 0) + 2
+            ring_vram_bytes = 2 * max_mb_tok * hidden_size * 2 * max_staged_tensors
+            free_vram_bytes, _ = torch.cuda.mem_get_info(device)
+            if free_vram_bytes < ring_vram_bytes + 4_000_000_000:
+                sb_prefetch = False
+                print(
+                    f"gather_moments_streaming: super-batch {sb_idx + 1} disabling 2-slot prefetch "
+                    f"(free VRAM {free_vram_bytes / 1e9:.1f} GB < ring {ring_vram_bytes / 1e9:.1f} GB + 4.0 GB headroom)",
+                    flush=True,
+                )
+
         for visit_idx, (layer, loop_pass) in enumerate(model.visits):
             model.expert_layers.load(layer)
-            # Replace the loaded fp32 layer with bf16 views for fast grouped_gemm.
             loaded = model.expert_layers[layer]
-            loaded.gate_up = loaded.gate_up.to(torch.bfloat16)
-            loaded.down = loaded.down.to(torch.bfloat16)
+            if loaded.gate_up.dtype != torch.bfloat16:
+                loaded.gate_up = loaded.gate_up.to(torch.bfloat16)
+            if loaded.down.dtype != torch.bfloat16:
+                loaded.down = loaded.down.to(torch.bfloat16)
+            del loaded
+
+            # Update loop-boundary host metadata before staging/prefetching this visit's micro-batches.
+            if layer == config.loop_start:
+                for st in mb_states:
+                    if loop_pass == 0:
+                        st["before_loop"] = (st["hidden"], list(st["blocks"]))
+                    else:
+                        prev_b = st["blocks"][len(st["before_loop"][1]) + 1 :]
+                        st["previous_pass"] = (prev_b, st["hidden"])
+                    st["hidden"] = st["before_loop"][0]
+                    st["blocks"] = list(st["before_loop"][1])
+            if layer == config.loop_end:
+                for st in mb_states:
+                    st["previous_pass"] = None
+                    st["before_loop"] = None
+            for st in mb_states:
+                _refresh_free_host(st)
+            need_loop_msg = config.is_loop_layer(layer) and loop_pass > 0
+            is_boundary = config.is_block_boundary(layer)
 
             if not dense_only:
-                h_gu = torch.zeros((num_experts, hidden_size, hidden_size), dtype=torch.float32, device=device)
-                h_dn = torch.zeros((num_experts, inter_size, inter_size), dtype=torch.float32, device=device)
-                tok_counts = torch.zeros(num_experts, dtype=torch.float64, device=device)
-                w_sum = torch.zeros(num_experts, dtype=torch.float64, device=device)
-                w2_sum = torch.zeros(num_experts, dtype=torch.float64, device=device)
+                assert h_gu_triu is not None and h_dn_triu is not None
+                assert tok_counts is not None and w_sum is not None and w2_sum is not None
+                h_gu_triu.zero_()
+                h_dn_triu.zero_()
+                tok_counts.zero_()
+                w_sum.zero_()
+                w2_sum.zero_()
             attn_sums: dict[str, torch.Tensor] = {}
             active_tok_slice = [0, 0]
 
-            yaqa_match_total = [0, 0]
+            yaqa_hit_gpu = torch.zeros((), dtype=torch.int64, device=device) if yaqa_w is not None else None
+            yaqa_total_rows = [0]
 
             def observe_attn(which: str, inp: torch.Tensor):
                 # Keep attention Grams unweighted (attn_sqrt_alpha is W_o's hidden adjoint,
@@ -831,83 +1251,111 @@ def gather_moments_streaming(
             ):
                 topk = routing_weights.shape[1]
                 flat_w = routing_weights.reshape(-1)[perm]  # [T*topk] fp32, sorted by expert
-                off_cpu = offsets.tolist()
-                tok_idx = perm.long() // topk
+
+                # Vectorized expert usage/weight moments with explicit output_size (zero GPU sync).
+                counts_e = (offsets[1:] - offsets[:-1]).to(torch.int64)
+                tok_counts.add_(counts_e.to(torch.float64))
+                exp_ids = torch.repeat_interleave(exp_arange, counts_e, output_size=flat_w.numel())
+                flat_w_d = flat_w.double()
+                w_sum.index_add_(0, exp_ids, flat_w_d)
+                w2_sum.index_add_(0, exp_ids, flat_w_d.square())
+
                 if yaqa_w is not None:
                     s0, s1 = active_tok_slice
-                    t_mb = s1 - s0
-                    # Join gate_up_sqrt_alpha by exact (visit, token, expert_id) — never blindly by slot!
-                    gu_raw = yaqa_w["gate_up_sqrt_alpha"][visit_idx, s0:s1].float()  # [t_mb, topk]
+                    tok_idx = perm.long() // topk
+                    # On-device join by exact (visit, token, expert_id) — zero offsets.tolist() or .cpu() fence!
+                    gu_raw_g = yaqa_w["gate_up_sqrt_alpha"][visit_idx, s0:s1].to(device=device, dtype=torch.float32)
                     if "chosen_experts" in yaqa_w:
-                        y_ch = yaqa_w["chosen_experts"][visit_idx, s0:s1]  # [t_mb, topk] int16
-                        # Reconstruct current chosen expert per sorted row from offsets.
-                        cur_exp = torch.repeat_interleave(
-                            torch.arange(num_experts, dtype=torch.int16),
-                            torch.tensor([off_cpu[e + 1] - off_cpu[e] for e in range(num_experts)], dtype=torch.long),
-                        )
-                        tok_cpu = tok_idx.cpu()
-                        # Match each (tok, cur_exp) against y_ch[tok, 0..topk-1].
-                        matches = y_ch[tok_cpu] == cur_exp[:, None]  # [t_mb*topk, topk]
+                        y_ch_g = yaqa_w["chosen_experts"][visit_idx, s0:s1].to(device=device, dtype=torch.int64)
+                        matches = y_ch_g[tok_idx] == exp_ids[:, None]  # [t_mb*topk, topk]
                         hit = matches.any(dim=-1)
-                        slot_match = matches.float().argmax(dim=-1)
-                        matched_val = gu_raw[tok_cpu, slot_match]
-                        # Fallback for rare BF16 tie swaps: token's mean sqrt_alpha across its topk slots.
-                        fallback_val = gu_raw.mean(dim=-1)[tok_cpu]
-                        gu_scale = torch.where(hit, matched_val, fallback_val).to(device)
-                        yaqa_match_total[0] += int(hit.sum().item())
-                        yaqa_match_total[1] += int(hit.numel())
+                        slot_match = matches.to(torch.int64).argmax(dim=-1)
+                        matched_val = gu_raw_g[tok_idx, slot_match]
+                        fallback_val = gu_raw_g.mean(dim=-1)[tok_idx]
+                        gu_scale = torch.where(hit, matched_val, fallback_val)
+                        assert yaqa_hit_gpu is not None
+                        yaqa_hit_gpu.add_(hit.sum())
+                        yaqa_total_rows[0] += hit.numel()
                     else:
-                        gu_scale = gu_raw.reshape(-1)[perm.cpu()].to(device)
-                    dn_scale = yaqa_w["down_sqrt_alpha"][visit_idx, s0:s1].float().to(device)[tok_idx] * flat_w
-                    x_sorted = inputs_bf16[tok_idx].float() * gu_scale[:, None]
-                    a_sorted = activated_bf16.float() * dn_scale[:, None]
+                        gu_scale = gu_raw_g.reshape(-1)[perm.long()]
+                    dn_scale = (
+                        yaqa_w["down_sqrt_alpha"][visit_idx, s0:s1].to(device=device, dtype=torch.float32)[tok_idx]
+                        * flat_w
+                    )
                 else:
-                    # Gather weighted inputs once for the whole micro-batch.
-                    x_sorted = inputs_bf16[tok_idx].float() * flat_w[:, None]
-                    a_sorted = activated_bf16.float() * flat_w[:, None]
-                # TF32 for the 7.3 PFLOP Hessian outer products (46.8 vs 6.5 TFLOP/s on CMP 170HX,
-                # 10-bit mantissa > BF16 inputs, fp32 accumulate). Routing & attention stay exact.
-                prev_tf32 = torch.backends.cuda.matmul.allow_tf32
-                torch.backends.cuda.matmul.allow_tf32 = True
-                try:
-                    for e in range(num_experts):
-                        s, end = off_cpu[e], off_cpu[e + 1]
-                        if s == end:
-                            continue
-                        xs = x_sorted[s:end]
-                        as_ = a_sorted[s:end]
-                        h_gu[e].addmm_(xs.T, xs)
-                        h_dn[e].addmm_(as_.T, as_)
-                        we = flat_w[s:end].double()
-                        tok_counts[e] += end - s
-                        w_sum[e] += we.sum()
-                        w2_sum[e] += we.square().sum()
-                finally:
-                    torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+                    gu_scale = flat_w
+                    dn_scale = flat_w
 
-            for st in mb_states:
+                # Fused upper-triangular grouped SYRK: TF32 tensor-core dot with FP32 accumulate,
+                # 2x fewer FLOPs, zero offsets.tolist() sync, zero intermediate [M, D] gather buffer.
+                grouped_syrk_triu(
+                    inputs_bf16,
+                    gu_scale,
+                    perm,
+                    offsets,
+                    topk=topk,
+                    gather=True,
+                    out=h_gu_triu,
+                    accumulate=True,
+                    allow_tf32=True,
+                )
+                grouped_syrk_triu(
+                    activated_bf16,
+                    dn_scale,
+                    perm,
+                    offsets,
+                    topk=topk,
+                    gather=False,
+                    out=h_dn_triu,
+                    accumulate=True,
+                    allow_tf32=True,
+                )
+
+            # Bounded 2-slot CUDA-event staging ring prevents unbounded in-flight GPU buffers
+            # if Python submission runs ahead of GPU compute or D2H copies.
+            h2d_slot_events = [torch.cuda.Event(), torch.cuda.Event()] if sb_prefetch else None
+            h2d_slot_used = [False, False]
+            d2h_slot_events = [torch.cuda.Event(), torch.cuda.Event()] if sb_prefetch else None
+            d2h_slot_used = [False, False]
+
+            prefetched = None
+            if sb_prefetch and mb_states:
+                with torch.cuda.stream(copy_stream):
+                    prefetched = _stage_to_device(mb_states[0], need_loop_msg, non_blocking=True)
+
+            for st_idx, st in enumerate(mb_states):
                 active_tok_slice[0], active_tok_slice[1] = st["tok_start"], st["tok_end"]
                 batch = st["batch"]
-                if layer == config.loop_start:
-                    if loop_pass == 0:
-                        st["before_loop"] = (st["hidden"], list(st["blocks"]))
-                    else:
-                        prev_b = st["blocks"][len(st["before_loop"][1]) + 1 :]
-                        st["previous_pass"] = (prev_b, st["hidden"])
-                    st["hidden"] = st["before_loop"][0]
-                    st["blocks"] = list(st["before_loop"][1])
-                if layer == config.loop_end:
-                    st["previous_pass"] = None
-
                 hidden_cpu = st["hidden"]
-                hidden = hidden_cpu.to(device)
-                blocks = [b.to(device) for b in st["blocks"]]
+                cur_slot = st_idx & 1
+
+                if sb_prefetch:
+                    compute_stream = torch.cuda.current_stream(device)
+                    compute_stream.wait_stream(copy_stream)
+                    hidden, blocks, blocks_buf, prev_b, prev_b_buf, prev_h = prefetched
+                    prefetched = None
+                    hidden.record_stream(compute_stream)
+                    if blocks_buf is not None:
+                        blocks_buf.record_stream(compute_stream)
+                    if prev_b_buf is not None:
+                        prev_b_buf.record_stream(compute_stream)
+                    if prev_h is not None:
+                        prev_h.record_stream(compute_stream)
+                    if st_idx + 1 < len(mb_states):
+                        next_slot = (st_idx + 1) & 1
+                        if h2d_slot_used[next_slot]:
+                            h2d_slot_events[next_slot].synchronize()
+                        with torch.cuda.stream(copy_stream):
+                            prefetched = _stage_to_device(mb_states[st_idx + 1], need_loop_msg, non_blocking=True)
+                else:
+                    hidden, blocks, blocks_buf, prev_b, prev_b_buf, prev_h = _stage_to_device(
+                        st, need_loop_msg, non_blocking=False
+                    )
+
                 messages = None
-                if config.is_loop_layer(layer) and loop_pass > 0:
-                    prev_b = [b.to(device) for b in st["previous_pass"][0]]
-                    prev_h = st["previous_pass"][1].to(device)
+                if need_loop_msg:
                     messages = loop_messages_fp32(model, prev_b, prev_h, layer - config.loop_start)
-                    del prev_b, prev_h
+                    del prev_b, prev_b_buf, prev_h
 
                 new_hidden = run_visit(
                     model,
@@ -921,42 +1369,100 @@ def gather_moments_streaming(
                     attention_observer=observe_attn,
                     moment_observer=None if dense_only else observe_moments,
                 )
-                st["hidden"] = new_hidden.cpu()
+                del hidden, blocks, blocks_buf, messages
+                if sb_prefetch:
+                    h2d_slot_events[cur_slot].record(compute_stream)
+                    h2d_slot_used[cur_slot] = True
+
+                dst_hidden = _pop_or_alloc_host_buf(st)
+                if sb_prefetch and dst_hidden.is_pinned():
+                    if d2h_slot_used[cur_slot]:
+                        d2h_slot_events[cur_slot].synchronize()
+                    d2h_stream.wait_stream(compute_stream)
+                    with torch.cuda.stream(d2h_stream):
+                        dst_hidden.copy_(new_hidden, non_blocking=True)
+                    new_hidden.record_stream(d2h_stream)
+                    d2h_slot_events[cur_slot].record(d2h_stream)
+                    d2h_slot_used[cur_slot] = True
+                else:
+                    dst_hidden.copy_(new_hidden, non_blocking=False)
+                del new_hidden
+                st["hidden"] = dst_hidden
                 # Only block-boundary layers append the visit's input hidden state to blocks.
-                if config.is_block_boundary(layer):
+                if is_boundary:
                     st["blocks"].append(hidden_cpu)
-                del hidden, blocks, new_hidden, messages
+
+            if sb_prefetch:
+                copy_stream.synchronize()
+                d2h_stream.synchronize()
 
             if not dense_only:
-                # Symmetrize before packing upper triangles (cuBLAS tiles can differ by 1 ULP across transpose).
-                h_gu = 0.5 * (h_gu + h_gu.transpose(-1, -2))
-                h_dn = 0.5 * (h_dn + h_dn.transpose(-1, -2))
-                _add_packed_moments_file(
-                    out_directory / f"layer{layer:02d}.moments.safetensors",
-                    {
-                        "gate_up_triu": pack_upper_triangle(h_gu).cpu(),
-                        "down_triu": pack_upper_triangle(h_dn).cpu(),
-                        "tokens": tok_counts.cpu(),
-                        "weight": w_sum.cpu(),
-                        "weight_squared": w2_sum.cpu(),
-                    },
-                )
-                del h_gu, h_dn
-            _add_packed_moments_file(
-                out_directory / f"layer{layer:02d}.attention.safetensors",
-                {k: v.double().cpu() for k, v in attn_sums.items()},
-            )
+                assert gu_stage is not None and dn_stage is not None
+                assert tok_stage is not None and w_stage is not None and w2_stage is not None
+                # Enqueue all 5 visit-export D2H copies into reusable pinned buffers and wait ONCE.
+                non_blk = use_prefetch and gu_stage.is_pinned()
+                gu_stage.copy_(h_gu_triu, non_blocking=non_blk)
+                dn_stage.copy_(h_dn_triu, non_blocking=non_blk)
+                tok_stage.copy_(tok_counts, non_blocking=non_blk)
+                w_stage.copy_(w_sum, non_blocking=non_blk)
+                w2_stage.copy_(w2_sum, non_blocking=non_blk)
+                if non_blk:
+                    torch.cuda.current_stream(device).synchronize()
+                if in_ram_moments:
+                    if layer not in host_moments:
+                        host_moments[layer] = {
+                            "gate_up_triu": torch.empty(gu_stage.shape, dtype=gu_stage.dtype).copy_(gu_stage),
+                            "down_triu": torch.empty(dn_stage.shape, dtype=dn_stage.dtype).copy_(dn_stage),
+                            "tokens": torch.empty(tok_stage.shape, dtype=tok_stage.dtype).copy_(tok_stage),
+                            "weight": torch.empty(w_stage.shape, dtype=w_stage.dtype).copy_(w_stage),
+                            "weight_squared": torch.empty(w2_stage.shape, dtype=w2_stage.dtype).copy_(w2_stage),
+                        }
+                    else:
+                        acc = host_moments[layer]
+                        acc["gate_up_triu"].add_(gu_stage)
+                        acc["down_triu"].add_(dn_stage)
+                        acc["tokens"].add_(tok_stage)
+                        acc["weight"].add_(w_stage)
+                        acc["weight_squared"].add_(w2_stage)
+                else:
+                    _add_packed_moments_file(
+                        out_directory / f"layer{layer:02d}.moments.safetensors",
+                        {
+                            "gate_up_triu": gu_stage,
+                            "down_triu": dn_stage,
+                            "tokens": tok_stage,
+                            "weight": w_stage,
+                            "weight_squared": w2_stage,
+                        },
+                    )
+            attn_cpu = {k: v.double().cpu() for k, v in attn_sums.items()}
             del attn_sums
-            model.expert_layers.drop()
+            if in_ram_moments:
+                if layer not in host_attn:
+                    host_attn[layer] = attn_cpu
+                else:
+                    acc_a = host_attn[layer]
+                    for k, v in attn_cpu.items():
+                        if k in acc_a:
+                            acc_a[k].add_(v)
+                        else:
+                            acc_a[k] = v
+                    del attn_cpu
+            else:
+                _add_packed_moments_file(out_directory / f"layer{layer:02d}.attention.safetensors", attn_cpu)
+                del attn_cpu
+            if not resident:
+                model.expert_layers.drop()
             if (visit_idx + 1) % 6 == 0 or visit_idx == len(model.visits) - 1:
                 m_str = (
-                    f", yaqa_expert_match={100.0 * yaqa_match_total[0] / max(yaqa_match_total[1], 1):.2f}%"
-                    if yaqa_w is not None and yaqa_match_total[1] > 0
+                    f", yaqa_expert_match={100.0 * int(yaqa_hit_gpu.item()) / max(yaqa_total_rows[0], 1):.2f}%"
+                    if yaqa_w is not None and yaqa_hit_gpu is not None and yaqa_total_rows[0] > 0
                     else ""
                 )
+                peak_gb = torch.cuda.max_memory_allocated() / 1e9 if device.type == "cuda" else 0.0
                 print(
                     f"super-batch {sb_idx + 1}/{len(super_batches)} visit {visit_idx + 1}/{len(model.visits)} "
-                    f"(layer {layer}), {time.time() - started:.0f} s, peak {torch.cuda.max_memory_allocated() / 1e9:.2f} GB{m_str}",
+                    f"(layer {layer}), {time.time() - started:.0f} s, peak {peak_gb:.2f} GB{m_str}",
                     flush=True,
                 )
 
@@ -970,13 +1476,32 @@ def gather_moments_streaming(
             final = rms_norm_bf16(final, weights["norm.weight"], config.rms_norm_epsilon).double()
             final_moments += (final.T @ final).cpu()
             del hidden, blocks, final
+        del mb_states
+        pinned_arena.clear()
+
+    del h_gu_triu, h_dn_triu, tok_counts, w_sum, w2_sum, gu_stage, dn_stage, tok_stage, w_stage, w2_stage
+
+    if in_ram_moments:
+        t_flush = time.time()
+        for layer in sorted(host_moments):
+            _add_packed_moments_file(
+                out_directory / f"layer{layer:02d}.moments.safetensors",
+                host_moments.pop(layer),
+            )
+        for layer in sorted(host_attn):
+            _add_packed_moments_file(
+                out_directory / f"layer{layer:02d}.attention.safetensors",
+                host_attn.pop(layer),
+            )
+        print(f"Flushed in-RAM moments to {out_directory} in {time.time() - t_flush:.1f}s", flush=True)
 
     save_file({"final": final_moments}, out_directory / "final.safetensors")
     manifest = {
         "format": "packed_moments_v1",
         "dense_only": dense_only,
-        "resident": False,
-        "yaqa_weighted": yaqa_weights_path is not None,
+        "resident": resident,
+        "in_ram_moments": in_ram_moments,
+        "yaqa_weighted": yaqa_weighted,
         "tokens": sum(map(len, documents)),
         "documents": len(documents),
         "seconds": round(time.time() - started, 1),

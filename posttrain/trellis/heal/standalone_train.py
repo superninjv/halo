@@ -344,6 +344,11 @@ class _ChunkedHiddenAlignFn(torch.autograd.Function):
         return grad_s * grad_out.to(device=grad_s.device, dtype=grad_s.dtype), None, None, None, None
 
 
+def _hid_align_weights(tok_w: torch.Tensor, text_w: torch.Tensor) -> torch.Tensor:
+    """Zero out hidden-alignment weights on pure-CE (`text_w >= 1.0`) tokens so the teacher never pulls against them."""
+    return torch.where(text_w < 1.0, tok_w, torch.zeros_like(tok_w))
+
+
 def compute_hidden_align_loss_chunked(
     student_taps: dict[int, torch.Tensor],
     teacher_taps: dict[int, torch.Tensor],
@@ -938,8 +943,9 @@ def _pp2_seg5b_bwd(
     )
     loss_hid = torch.zeros((), dtype=torch.float32, device=tok_w.device)
     if hidden_align_weight > 0.0 and 48 in st.taps and 48 in teacher_taps_s1:
+        hid_w = _hid_align_weights(tok_w, text_w)
         loss_hid = compute_hidden_align_loss_chunked(
-            {48: st.taps[48]}, {48: teacher_taps_s1[48]}, tok_w, global_w_sum, num_total_taps=num_total_taps
+            {48: st.taps[48]}, {48: teacher_taps_s1[48]}, hid_w, global_w_sum, num_total_taps=num_total_taps
         )
     tot_loss = loss_kd + float(hidden_align_weight) * loss_hid
     metrics = {
@@ -1212,7 +1218,7 @@ def run_pp2_wave_backward(
             g, h41 = _pp2_seg5a_bwd(
                 s1[k],
                 teacher_taps_list[k],
-                tok_ws[k],
+                _hid_align_weights(tok_ws[k], text_ws[k]),
                 global_w_sum,
                 hidden_align_weight=hidden_align_weight,
                 num_total_taps=num_total_taps,
@@ -1286,7 +1292,7 @@ def run_pp2_wave_backward(
             s0[k],
             rg2,
             teacher_taps_list[k],
-            tok_ws[k],
+            _hid_align_weights(tok_ws[k], text_ws[k]),
             global_w_sum,
             hidden_align_weight=hidden_align_weight,
             num_total_taps=num_total_taps,
@@ -1298,7 +1304,7 @@ def run_pp2_wave_backward(
         agg["hid_s0"] += _pp2_seg0a_bwd(
             s0[k],
             teacher_taps_list[k],
-            tok_ws[k],
+            _hid_align_weights(tok_ws[k], text_ws[k]),
             global_w_sum,
             hidden_align_weight=hidden_align_weight,
             num_total_taps=num_total_taps,
@@ -1445,7 +1451,7 @@ def run_pp2_ts_1f1b(
                 s0[k],  # type: ignore[arg-type]
                 r_g2,
                 t_taps,
-                tok_ws[k],
+                _hid_align_weights(tok_ws[k], text_ws[k]),
                 global_w_sum,
                 hidden_align_weight=hidden_align_weight,
                 num_total_taps=num_total_taps,
@@ -1460,7 +1466,7 @@ def run_pp2_ts_1f1b(
             agg["hid_s0"] += _pp2_seg0a_bwd(
                 s0[k],  # type: ignore[arg-type]
                 t_taps,
-                tok_ws[k],
+                _hid_align_weights(tok_ws[k], text_ws[k]),
                 global_w_sum,
                 hidden_align_weight=hidden_align_weight,
                 num_total_taps=num_total_taps,
@@ -1581,7 +1587,7 @@ def run_pp2_ts_1f1b(
         g4, h41 = _pp2_seg5a_bwd(
             s1[k],  # type: ignore[arg-type]
             t_taps,
-            tok_ws[k],
+            _hid_align_weights(tok_ws[k], text_ws[k]),
             global_w_sum,
             hidden_align_weight=hidden_align_weight,
             num_total_taps=num_total_taps,
@@ -2209,6 +2215,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--kinds", type=str, default=",".join(DEFAULT_KINDS))
     ap.add_argument("--defensive-sec-text-weight", type=float, default=0.15)
     ap.add_argument("--defensive-bcd-text-weight", type=float, default=1.0)
+    ap.add_argument(
+        "--defensive-bcd-prompt-weight",
+        type=float,
+        default=0.0,
+        help="Prompt token weight for kind=defensive_bcd (0.0 prevents unmodified teacher KL on pure-CE identity prompts)",
+    )
     ap.add_argument("--authored-text-weight", type=float, default=0.0)
 
     # Verification, logging, checkpointing & resume.
@@ -2259,7 +2271,7 @@ def main(argv: list[str] | None = None) -> int:
             "defensive_sec_reply": 1.0,
             "defensive_sec_prompt": 0.03,
             "defensive_bcd_reply": 1.0,
-            "defensive_bcd_prompt": 0.03,
+            "defensive_bcd_prompt": float(args.defensive_bcd_prompt_weight),
         },
         "text_weight": {
             k: v
@@ -2871,7 +2883,7 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         lhid = (
                             compute_hidden_align_loss_chunked(
-                                s_taps, t_taps, w_tw[k], global_w_sum, num_total_taps=len(tap_ids)
+                                s_taps, t_taps, _hid_align_weights(w_tw[k], w_txw[k]), global_w_sum, num_total_taps=len(tap_ids)
                             )
                             if (args.hidden_align_weight > 0.0 and tap_ids)
                             else torch.zeros((), dtype=torch.float32, device=topo.device)

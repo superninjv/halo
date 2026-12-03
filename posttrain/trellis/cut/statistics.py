@@ -336,15 +336,19 @@ def main() -> None:
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--whole", action="store_true")
     ap.add_argument("--positions-at-once", type=int)
-    ap.add_argument("--streaming", action="store_true")
-    ap.add_argument("--dense-only", action="store_true")
-    ap.add_argument("--resident", action="store_true")
+    ap.add_argument("--streaming", action="store_true", help="Accumulate packed upper-triangle Hessians without writing raw activations.")
+    ap.add_argument("--dense-only", action="store_true", help="Gather attention and final-state moments only (requires --streaming).")
+    ap.add_argument("--resident", action="store_true", help="Hold BF16 expert layers resident in GPU HBM during --streaming gather (>=68 GB VRAM for full Hessians).")
     ap.add_argument("--super-batch-tokens", type=int, default=500_000)
     ap.add_argument("--ids-file", type=Path)
     ap.add_argument("--yaqa-weights", type=Path)
     args = ap.parse_args()
 
+    if (args.resident or args.dense_only) and not args.streaming:
+        raise SystemExit("--resident and --dense-only require --streaming")
     if args.merge:
+        if args.streaming:
+            raise SystemExit("--merge cannot be combined with --streaming/--resident/--dense-only")
         merge(args.name, args.merge)
         return
     if not args.ids_directory and not args.ids_file:
