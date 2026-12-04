@@ -1,0 +1,406 @@
+{
+  "schema": "public_v945_bw_b5c_sculpted_refit_audit.v1",
+  "stages_requested": [
+    "download",
+    "tables",
+    "stats",
+    "dense",
+    "banks",
+    "sensitivity",
+    "rd",
+    "score",
+    "export"
+  ],
+  "sculpt_manifest": {
+    "schema": "inkling2_sculpted_bf16_base.v1",
+    "preset": "Loop50_Coda100_wo_ud",
+    "model_repo": "thinkingmachines/Inkling-2-Mini",
+    "resolved_model_sha": "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+    "config_sha256": "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+    "base_checkpoint_sha256": "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+    "sculpted_checkpoint_sha256": "e05b4de4082b292af337d3608c477031a06985e0e0e4298add54705f695de6d0",
+    "sculpted_checkpoint_size": 19526019168,
+    "basis_file": "teacher_sculptor_basis_L6_L23.pt",
+    "basis_sha256": "441bf265d85ada855fcefd1f83e443535da802436ddf7e98783d4d3aead0b275",
+    "loop_alpha": 0.5,
+    "coda_alpha": 1.0,
+    "layers_edited": [
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23
+    ],
+    "verified_unedited_tensors_bit_exact": 1226,
+    "max_target_err_fp32": 9.798300670948487e-07,
+    "max_harm_dir_drift_fp32": 1.185257457448481e-06,
+    "max_target_err_bf16_disk": 0.0023172396660348085,
+    "max_harm_dir_drift_bf16_disk": 0.0014215385280519223,
+    "per_layer": {
+      "L6": {
+        "alpha": 0.5,
+        "err_fp32": 9.384953075315102e-07,
+        "harm_drift_fp32": 1.1397986126622639e-06,
+        "err_bf16": 0.0019657135878162904,
+        "harm_drift_bf16": 0.001190917414116414
+      },
+      "L7": {
+        "alpha": 0.5,
+        "err_fp32": 9.247727765338113e-07,
+        "harm_drift_fp32": 1.1760489961809899e-06,
+        "err_bf16": 0.0020791598030527733,
+        "harm_drift_bf16": 0.001277939927488899
+      },
+      "L8": {
+        "alpha": 0.5,
+        "err_fp32": 9.413677294555655e-07,
+        "harm_drift_fp32": 1.1745362397297883e-06,
+        "err_bf16": 0.0020703623277323704,
+        "harm_drift_bf16": 0.0013414607722840694
+      },
+      "L9": {
+        "alpha": 0.5,
+        "err_fp32": 9.473085039691334e-07,
+        "harm_drift_fp32": 1.13245134579641e-06,
+        "err_bf16": 0.0018496305506702578,
+        "harm_drift_bf16": 0.0011407912737299078
+      },
+      "L10": {
+        "alpha": 0.5,
+        "err_fp32": 9.347654098028703e-07,
+        "harm_drift_fp32": 1.0904886297503233e-06,
+        "err_bf16": 0.0015280384426419622,
+        "harm_drift_bf16": 0.0011439716256235618
+      },
+      "L11": {
+        "alpha": 0.5,
+        "err_fp32": 8.996290842505514e-07,
+        "harm_drift_fp32": 1.1386603181276437e-06,
+        "err_bf16": 0.0018090684664835402,
+        "harm_drift_bf16": 0.0012845283454905566
+      },
+      "L12": {
+        "alpha": 0.5,
+        "err_fp32": 9.798300670948487e-07,
+        "harm_drift_fp32": 1.1788840047247375e-06,
+        "err_bf16": 0.0023172396660348085,
+        "harm_drift_bf16": 0.0013714741971140535
+      },
+      "L13": {
+        "alpha": 0.5,
+        "err_fp32": 9.218380605490904e-07,
+        "harm_drift_fp32": 1.099925943801268e-06,
+        "err_bf16": 0.0018553409791426745,
+        "harm_drift_bf16": 0.0012295254077323552
+      },
+      "L14": {
+        "alpha": 0.5,
+        "err_fp32": 9.102061779723035e-07,
+        "harm_drift_fp32": 1.143598761133686e-06,
+        "err_bf16": 0.0019146855284259627,
+        "harm_drift_bf16": 0.0011239450266457445
+      },
+      "L15": {
+        "alpha": 0.5,
+        "err_fp32": 9.234717609932156e-07,
+        "harm_drift_fp32": 1.155909621664455e-06,
+        "err_bf16": 0.0018684815322783709,
+        "harm_drift_bf16": 0.001180447173613439
+      },
+      "L16": {
+        "alpha": 0.5,
+        "err_fp32": 8.938074631135632e-07,
+        "harm_drift_fp32": 1.1072919976103568e-06,
+        "err_bf16": 0.0016423965268390435,
+        "harm_drift_bf16": 0.0011633286442532117
+      },
+      "L17": {
+        "alpha": 0.5,
+        "err_fp32": 8.916985724877868e-07,
+        "harm_drift_fp32": 1.1125949029410645e-06,
+        "err_bf16": 0.0017233580004949948,
+        "harm_drift_bf16": 0.0010868417626391075
+      },
+      "L18": {
+        "alpha": 1.0,
+        "err_fp32": 9.099623802868071e-07,
+        "harm_drift_fp32": 1.185257457448481e-06,
+        "err_bf16": 0.0018296116943613146,
+        "harm_drift_bf16": 0.0014052589829295825
+      },
+      "L19": {
+        "alpha": 1.0,
+        "err_fp32": 8.601936944236313e-07,
+        "harm_drift_fp32": 1.111957902203793e-06,
+        "err_bf16": 0.0015814568106111216,
+        "harm_drift_bf16": 0.0012206438844850854
+      },
+      "L20": {
+        "alpha": 1.0,
+        "err_fp32": 8.72792673263724e-07,
+        "harm_drift_fp32": 1.1010486175756535e-06,
+        "err_bf16": 0.001493499741019196,
+        "harm_drift_bf16": 0.0011950699829955265
+      },
+      "L21": {
+        "alpha": 1.0,
+        "err_fp32": 8.282744209686749e-07,
+        "harm_drift_fp32": 1.0659612695693114e-06,
+        "err_bf16": 0.0012780970728966457,
+        "harm_drift_bf16": 0.0010336950069324237
+      },
+      "L22": {
+        "alpha": 1.0,
+        "err_fp32": 8.313826317713163e-07,
+        "harm_drift_fp32": 1.0666182835942243e-06,
+        "err_bf16": 0.0013939391948470698,
+        "harm_drift_bf16": 0.0011203409212983606
+      },
+      "L23": {
+        "alpha": 1.0,
+        "err_fp32": 8.715099825644261e-07,
+        "harm_drift_fp32": 1.1268216714480375e-06,
+        "err_bf16": 0.0019055719057675296,
+        "harm_drift_bf16": 0.0014215385280519223
+      }
+    },
+    "sculpt_wall_s": 59.9
+  },
+  "refit_result": {
+    "run_id": "f3d386ac176f6a22",
+    "resolved_model_sha": "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+    "stages": [
+      "download",
+      "tables",
+      "stats",
+      "dense",
+      "banks",
+      "sensitivity",
+      "rd",
+      "score",
+      "export"
+    ],
+    "wall_seconds": 6771.4,
+    "scores": {
+      "raw": {
+        "split": "raw",
+        "metric_scope": "full",
+        "positions": 872789,
+        "expected_positions": 872789,
+        "kl": 0.010980232206112068,
+        "agree": 0.9662449916302794,
+        "max_kl": 0.025,
+        "min_agree": 0.94,
+        "passed": true,
+        "ids_sha256": "59061d9f794a55044f42c9e6b456beb940855737d6bb0fc74ebfa3b935fe4ff3",
+        "report_file": "public-v945-bw-kkt-b5c-raw.json",
+        "report_sha256": "51971d9537e7f468f3daede77c3166431418643efb575cf35529a70a29ead13c"
+      },
+      "replies": {
+        "split": "replies",
+        "metric_scope": "assistant",
+        "positions": 104338,
+        "expected_positions": 104338,
+        "kl": 0.012473589867986556,
+        "agree": 0.9636086564818187,
+        "full_positions": 404761,
+        "full_expected_positions": 404761,
+        "full_kl": 0.21681287565265153,
+        "full_agree": 0.8914001101884816,
+        "max_kl": 0.06,
+        "min_agree": 0.92,
+        "passed": true,
+        "ids_sha256": "16e645c0c48f70274a6044f17ae122947f6e616a4297916f6fba820615545491",
+        "report_file": "public-v945-bw-kkt-b5c-replies.json",
+        "report_sha256": "b03ded221b2462d8fe60dae28479891666c0debf3647be434e3d1d2de7cd5f48"
+      }
+    },
+    "export": {
+      "schema": "public_v945_bw_b5c_refit.v3",
+      "bundle_name": "fit-public_long1_v3-sculptT3-v945-bw-b5c",
+      "run_id": "f3d386ac176f6a22",
+      "model_repo": "thinkingmachines/Inkling-2-Mini",
+      "resolved_model_sha": "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+      "expert_files": 161,
+      "expert_matrices": 6144,
+      "dense_file": "dense.fit-attn-b5c-out-b5c.safetensors",
+      "dense_matrices": 145,
+      "total_safetensors_gb": 9.7841,
+      "quant_artifacts_sha256": "f691a6300f567c5f825ed01b3d186e687576cba995d41dc62b1df1f938eb7bcd",
+      "scores": {
+        "raw": {
+          "split": "raw",
+          "metric_scope": "full",
+          "positions": 872789,
+          "expected_positions": 872789,
+          "kl": 0.010980232206112068,
+          "agree": 0.9662449916302794,
+          "max_kl": 0.025,
+          "min_agree": 0.94,
+          "passed": true,
+          "ids_sha256": "59061d9f794a55044f42c9e6b456beb940855737d6bb0fc74ebfa3b935fe4ff3",
+          "report_file": "public-v945-bw-kkt-b5c-raw.json",
+          "report_sha256": "51971d9537e7f468f3daede77c3166431418643efb575cf35529a70a29ead13c"
+        },
+        "replies": {
+          "split": "replies",
+          "metric_scope": "assistant",
+          "positions": 104338,
+          "expected_positions": 104338,
+          "kl": 0.012473589867986556,
+          "agree": 0.9636086564818187,
+          "full_positions": 404761,
+          "full_expected_positions": 404761,
+          "full_kl": 0.21681287565265153,
+          "full_agree": 0.8914001101884816,
+          "max_kl": 0.06,
+          "min_agree": 0.92,
+          "passed": true,
+          "ids_sha256": "16e645c0c48f70274a6044f17ae122947f6e616a4297916f6fba820615545491",
+          "report_file": "public-v945-bw-kkt-b5c-replies.json",
+          "report_sha256": "b03ded221b2462d8fe60dae28479891666c0debf3647be434e3d1d2de7cd5f48"
+        }
+      },
+      "wall_seconds": 6760.6
+    }
+  },
+  "pre_export_b5c_retention_audit": {
+    "dense_file": "dense.fit-attn-b5c-out-b5c.safetensors",
+    "dense_sha256": "7fb96c501ac54d62bbdd19ebf7cf22ac65c1d2e0949a35688b303ff3dbac3dd5",
+    "layers_audited": 18,
+    "min_retained_pct": 99.95,
+    "max_retained_pct": 100.53,
+    "max_target_err": 0.04604,
+    "max_harm_drift": 0.04685,
+    "thresholds": {
+      "min_retained_pct": 90.0,
+      "max_target_err": 0.12,
+      "max_harm_drift": 0.12
+    },
+    "passed": true,
+    "per_layer": {
+      "L6": {
+        "alpha": 0.5,
+        "retained_pct": 100.38,
+        "target_err": 0.03879,
+        "harm_drift": 0.03772
+      },
+      "L7": {
+        "alpha": 0.5,
+        "retained_pct": 100.51,
+        "target_err": 0.04043,
+        "harm_drift": 0.04202
+      },
+      "L8": {
+        "alpha": 0.5,
+        "retained_pct": 100.31,
+        "target_err": 0.03925,
+        "harm_drift": 0.04213
+      },
+      "L9": {
+        "alpha": 0.5,
+        "retained_pct": 100.22,
+        "target_err": 0.03762,
+        "harm_drift": 0.03596
+      },
+      "L10": {
+        "alpha": 0.5,
+        "retained_pct": 100.41,
+        "target_err": 0.03467,
+        "harm_drift": 0.03691
+      },
+      "L11": {
+        "alpha": 0.5,
+        "retained_pct": 100.12,
+        "target_err": 0.03655,
+        "harm_drift": 0.04144
+      },
+      "L12": {
+        "alpha": 0.5,
+        "retained_pct": 100.09,
+        "target_err": 0.04266,
+        "harm_drift": 0.04561
+      },
+      "L13": {
+        "alpha": 0.5,
+        "retained_pct": 100.53,
+        "target_err": 0.03769,
+        "harm_drift": 0.03865
+      },
+      "L14": {
+        "alpha": 0.5,
+        "retained_pct": 100.17,
+        "target_err": 0.03594,
+        "harm_drift": 0.03666
+      },
+      "L15": {
+        "alpha": 0.5,
+        "retained_pct": 100.25,
+        "target_err": 0.03634,
+        "harm_drift": 0.03862
+      },
+      "L16": {
+        "alpha": 0.5,
+        "retained_pct": 100.24,
+        "target_err": 0.03554,
+        "harm_drift": 0.03834
+      },
+      "L17": {
+        "alpha": 0.5,
+        "retained_pct": 100.24,
+        "target_err": 0.036,
+        "harm_drift": 0.03844
+      },
+      "L18": {
+        "alpha": 1.0,
+        "retained_pct": 100.03,
+        "target_err": 0.04604,
+        "harm_drift": 0.04685
+      },
+      "L19": {
+        "alpha": 1.0,
+        "retained_pct": 99.99,
+        "target_err": 0.04081,
+        "harm_drift": 0.03906
+      },
+      "L20": {
+        "alpha": 1.0,
+        "retained_pct": 99.99,
+        "target_err": 0.04088,
+        "harm_drift": 0.04078
+      },
+      "L21": {
+        "alpha": 1.0,
+        "retained_pct": 99.99,
+        "target_err": 0.03671,
+        "harm_drift": 0.03582
+      },
+      "L22": {
+        "alpha": 1.0,
+        "retained_pct": 100.03,
+        "target_err": 0.03632,
+        "harm_drift": 0.03715
+      },
+      "L23": {
+        "alpha": 1.0,
+        "retained_pct": 99.95,
+        "target_err": 0.04206,
+        "harm_drift": 0.04613
+      }
+    }
+  },
+  "total_wall_seconds": 6771.4
+}

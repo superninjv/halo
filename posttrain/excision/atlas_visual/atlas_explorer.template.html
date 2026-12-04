@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Inkling-2-Mini · Run 3 atlas explorer</title>
+<style>
+:root{color-scheme:dark;--bg:#0a101a;--panel:#101a28;--line:#2a3b51;--ink:#f1f5ff;--muted:#acbed4;--faint:#8c9fb9;--teal:#65e1ca;--gold:#f4bf77;--lilac:#bbabff;font:15px/1.55 system-ui,sans-serif}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink)}.wrap{max-width:1700px;margin:auto;padding:30px clamp(17px,3.4vw,54px) 52px}
+header{padding:13px 0 21px}h1,h2,h3,p{margin:0}h1{font-size:clamp(37px,6vw,83px);line-height:1.12;letter-spacing:-.055em;margin:4px 0 9px}h2{font-size:24px;line-height:1.2;letter-spacing:-.025em}h3{font-size:15px;margin-top:18px}
+.kicker,.mono,code,.idlink,th{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}.kicker{color:var(--teal);text-transform:uppercase;letter-spacing:.15em;font-size:11px;font-weight:750}.deck{color:var(--muted);font-size:clamp(15px,1.6vw,20px)}a{color:var(--teal);text-underline-offset:3px}button,select,input{font:inherit;color:inherit;background:#0b1421;border:1px solid #3a4d67;border-radius:6px;padding:6px 10px;min-height:37px}button{cursor:pointer}button:hover{border-color:var(--teal)}:focus-visible{outline:2px solid var(--teal);outline-offset:3px}[hidden]{display:none!important}label{display:block;color:var(--muted);font-size:12px;margin-bottom:3px}input{width:153px}
+.arch{display:grid;grid-template-columns:repeat(5,1fr);gap:9px;margin-bottom:20px}.stage{background:var(--panel);border:1px solid var(--line);border-top:3px solid var(--stage);border-radius:6px;min-width:0;padding:11px 12px}.stage b{display:block;font-weight:690}.stage .mono{font-size:11px;color:var(--stage)}.stage small{display:block;color:var(--muted);line-height:1.3}
+.toolbar{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin:0 0 12px}.switch{display:flex;gap:4px;margin-right:5px}.switch button{min-height:37px}.switch button[aria-pressed=true]{color:var(--teal);background:#133234;border-color:#4b9f94;font-weight:680}.jump{display:flex;gap:5px}.space{flex:1}
+.main{display:grid;grid-template-columns:minmax(0,1fr) minmax(295px,350px);gap:14px;align-items:start}.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;min-width:0}.mapcard,.inspector,.evidence{padding:17px}.maphead{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}.fine,.status,.hint{font-size:12px;color:var(--muted)}.hint{margin:8px 0 11px}.status{color:var(--teal)}.warning{color:var(--gold);margin:6px 0 9px;font-size:13px}
+.mapscroll,.scroll{overflow:auto}.mapscroll svg{display:block;width:100%;min-width:850px;height:auto}.mapscroll svg.heads{min-width:575px}.mapscroll .foot{fill:var(--faint);font-size:10px}.gridlabel{font:10px ui-monospace,monospace}.cell{cursor:crosshair;stroke:none}.cell.dim{opacity:.15}.cell:focus,.cell:hover,.cell.selected{opacity:1;stroke:white;stroke-width:1.7;outline:none}.cell.target{stroke:white;stroke-width:.85}.cell.harm{stroke:var(--teal);stroke-width:1.2}.cell:focus,.cell:hover,.cell.selected{stroke-width:2;stroke:white}.cell.selected{paint-order:stroke fill}.svgBand{pointer-events:none}
+.legend{display:flex;flex-wrap:wrap;gap:4px 13px;color:var(--muted);font-size:12px;align-items:center;padding-top:8px}.chip{display:inline-block;width:11px;height:11px;border-radius:2px;vertical-align:-1px;margin-right:5px}.grad{display:inline-block;width:93px;height:9px;background:linear-gradient(90deg,#65bcff,#25374e,#fbc277);border-radius:2px}.hatch{background:repeating-linear-gradient(135deg,#171f2d,#171f2d 3px,#40506a 4px,#171f2d 5px)}
+.inspector{position:sticky;top:12px;max-height:min(82vh,970px);overflow:auto;scrollbar-color:var(--line) var(--panel)}.inspectHead{display:flex;gap:8px;justify-content:space-between;align-items:center}.inspectHead button{padding:3px 7px;font-size:11px;min-height:25px}.inspector h2{font-family:ui-monospace,monospace;font-size:24px;margin-top:4px;overflow-wrap:anywhere}.badge{display:inline-block;font-size:11px;color:var(--teal);background:#122b32;border:1px solid #305059;border-radius:4px;padding:1px 6px;margin:4px 4px 0 0}.meta{margin:5px 0;color:var(--muted);font-size:13px}.top3{margin:5px 0;color:var(--muted);font-size:12px}.top3 strong{color:var(--ink)}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{padding:5px 6px;text-align:left;border-bottom:1px solid #26364a;vertical-align:top}th{color:var(--faint);font-size:10px;text-transform:uppercase;letter-spacing:.035em}.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}.inspector td{font-size:11.5px}.inspector details{margin-top:10px}.token{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--teal)}blockquote{border-left:2px solid var(--line);padding-left:9px;margin:5px 0 10px;color:var(--muted);font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+.evidence{margin-top:15px}.evidence>h2{margin:4px 0 11px}.twocol{display:grid;grid-template-columns:1fr 1fr;gap:18px}.note{border-top:1px solid var(--line);padding-top:10px;color:var(--muted);font-size:13px}.note h3{margin:0 0 6px;color:var(--ink)}.note p+p{margin-top:8px}.idlink{color:var(--teal);text-decoration:underline;cursor:pointer;background:none;border:none;padding:0;min-height:0;font-size:.94em;white-space:nowrap}.idlink:hover{text-decoration:none}.linkgroup{margin:5px 0;line-height:1.7}.meter{color:var(--gold)}details>summary{cursor:pointer;color:var(--ink)}details>summary:hover{color:var(--teal)}code{font-size:.9em}.sources p{overflow-wrap:anywhere;font-size:12px}.compact td{padding-top:4px;padding-bottom:4px}.arms{min-width:950px}.arms td:first-child{font-size:12px}.arms .em td{background:#133034}.footrow{display:flex;gap:18px;flex-wrap:wrap;margin-top:18px;color:var(--muted);font-size:12px}
+@media(max-width:1050px){.main{grid-template-columns:minmax(0,1fr) 295px}.wrap{padding-left:16px;padding-right:16px}}@media(max-width:800px){.main,.twocol{grid-template-columns:minmax(0,1fr)}.inspector{position:static;max-height:none}.arch{display:flex;overflow:auto}.stage{min-width:122px}.space{display:none}.wrap{padding-top:14px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div class="kicker">Mechanistic interpretability / Run 03 / Offline atlas</div>
+  <h1>Inkling-2-Mini</h1>
+  <p class="deck">Where routed experts specialize, what repeated layers read out, and what was edited in the Coda.</p>
+</header>
+<nav class="arch" aria-label="Execution bands" id="arch"></nav>
+<section class="toolbar" aria-label="Atlas filters" id="controls">
+  <div class="switch" aria-label="Map">
+    <button id="experts-tab" type="button" aria-pressed="true">MoE experts</button>
+    <button id="heads-tab" type="button" aria-pressed="false">Attention visits</button>
+  </div>
+  <div id="role-field"><label for="role">Domain / primary role</label><select id="role"><option value="">All roles</option></select></div>
+  <div id="metric-field" hidden><label for="metric">Attention domain / metric</label><select id="metric"></select></div>
+  <div><label for="group">Layer group</label><select id="group"><option value="">All groups</option><option value="prelude">Prelude</option><option value="loop">3× Loop</option><option value="coda">Coda</option></select></div>
+  <div><label for="target">Surgical target</label><select id="target"><option value="">All slots</option><option value="arm9">Arm 9</option><option value="armE">Arm E · layer scope</option><option value="harm">Protected Harm</option></select></div>
+  <div class="space"></div>
+  <div><label for="query">Jump to exact ID</label><div class="jump"><input id="query" placeholder="L21.E038 / v45.H10" autocomplete="off" spellcheck="false"><button id="go" type="button">Go</button></div></div>
+</section>
+<div id="query-error" class="warning" role="status" hidden></div>
+<main class="main">
+  <section class="card mapcard" id="atlas" aria-labelledby="map-title">
+    <div class="maphead"><h2 id="map-title"></h2><span class="status mono" id="map-count"></span></div>
+    <p class="hint" id="map-help">Hover to preview; click to pin. Use arrow keys inside the map and Enter to pin a focused cell.</p>
+    <p class="warning" id="map-note" hidden></p>
+    <div class="mapscroll" id="map" aria-describedby="map-help"></div>
+    <div class="legend" id="legend"></div>
+  </section>
+  <aside class="card inspector" aria-label="Cell inspector" id="detail">
+    <div class="inspectHead"><div class="kicker" id="inspect-mode">Cell inspector</div><button type="button" id="clear" hidden>Unpin</button></div>
+    <div id="detail-body"></div>
+  </aside>
+</main>
+<section class="card evidence" id="landmarks"><div class="kicker">Landmarks & scope</div><h2>From discovery to intervention</h2><div class="twocol" id="landmark-body"></div></section>
+<section class="card evidence" id="signals"><div class="kicker">Residual signal & subspace</div><h2>Why the Coda was tested</h2><div class="twocol" id="signal-body"></div></section>
+<section class="card evidence"><div class="kicker">Scale-Up v3 · Held-out</div><h2>What the 12 arms changed</h2><p class="fine">Arms in this table use the scale-up protocol. The same coordinates do not make native Arm 9 or Arm E comparable to these runs.</p><div class="scroll" id="arm-body"></div></section>
+<section class="card evidence sources"><div class="kicker">Evidence ledger</div><h2>Sources & measurement limits</h2><div class="twocol" id="sources-body"></div></section>
+<div class="footrow"><a href="inkling2_mini_full_atlas.svg">Full-resolution figure (SVG)</a><a href="inkling2_mini_full_atlas.png">Static raster (PNG)</a><span>Self-contained explorer · all data shown are local artifacts or explicitly labeled derivations.</span></div>
+<noscript>JavaScript is required to inspect cells. The companion static figure does not require it.</noscript>
+</div>
+<script type="application/json" id="data">%%ATLAS_DATA%%</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const d = JSON.parse($('data').textContent);
+const esc = t => String(t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = (n, digits=4) => n == null ? '—' : n.toFixed(digits);
+const signed = (n, digits=4) => n == null ? '—' : (n>0?'+':'')+fmt(n,digits);
+const exact = n => n == null ? 'Not recorded' : String(n);
+const display = (n, digits=4, sign=false) => `<span title="Stored/derived float32: ${esc(exact(n))}">${sign?signed(n,digits):fmt(n,digits)}</span>`;
+const pad = (n, width=2) => String(n).padStart(width,'0');
+const expertId = (l,e) => `L${pad(l)}.E${pad(e,3)}`;
+const headId = (v,h) => `v${pad(v)}.H${pad(h)}`;
+const ph = (l,h) => `L${pad(l)}.H${pad(h)}`;
+const groups = {prelude:'Prelude',loop:'3× Loop',coda:'Coda'};
+const all = {experts:d.experts,heads:d.heads};
+const index = new Map([...d.experts,...d.heads].map((row,i)=>[row.id,{row,mode:i<d.experts.length?'experts':'heads'}]));
+const physical = new Map();
+for (const row of d.heads) {
+  if (!physical.has(row.physical)) physical.set(row.physical,[]);
+  physical.get(row.physical).push(row);
+}
+const [negative,zero,positive,missing,clip] = d.palette;
+const rgb = hex => hex.substring(1).match(/../g).map(c=>parseInt(c,16));
+const colors = [rgb(negative),rgb(zero),rgb(positive)];
+const heat = z => {
+  const end=colors[z<0?0:2], f=Math.min(Math.abs(z)/clip,1)**.65;
+  return `rgb(${colors[1].map((x,i)=>Math.round(x+(end[i]-x)*f)).join(',')})`;
+};
+let mode='experts', pinned=null, shown=null, pointerFrame=0, currentCell=null;
+const last = {experts:d.experts.find(e=>e.id==='L18.E076').id,heads:'v45.H10'};
+const link = (id, text=id) => `<button type="button" class="idlink" data-jump="${esc(id)}">${esc(text)}</button>`;
+const displayedMetric = () => $('metric').value;
+const linkList = ids => ids.map(id=>link(id)).join(' · ');
+
+function renderArchitecture(){
+  $('arch').innerHTML=d.bands.map((b,i)=>{
+    const l0=d.visits[b.first].layer,l1=d.visits[b.end-1].layer;
+    const detail=['Single visit','Shared weights · first visit','↻ Re-enter L06','↻ Re-enter L06','Single visit · output'][i];
+    return `<div class="stage" style="--stage:${b.color}"><b>${b.name}</b><span class="mono">L${pad(l0)}–${pad(l1)} / v${pad(b.first)}–${pad(b.end-1)}</span><small>${detail}</small></div>`;
+  }).join('');
+}
+
+function mapGeometry(){
+  return mode==='experts'?{x:64,y:30,dx:7.8,dy:14,n:128,r:24}:{x:117,y:29,dx:27,dy:9.1,n:24,r:48};
+}
+
+function headFill(row,metric){
+  const score=row.scores[metric];
+  if (!score || (['merit','mazurPhysical'].includes(metric)&&row.group==='loop')) return `url(#not-measured)`;
+  return heat(metric==='joint'?score[0]:score[1]);
+}
+
+function drawMap(){
+  const expert=mode==='experts', metric=displayedMetric(), g=mapGeometry(), rows=all[mode];
+  const w=g.x+g.n*g.dx+13,h=g.y+g.r*g.dy+14;
+  const headTitle=d.metrics[metric]?.[0] ?? $('metric').selectedOptions[0].textContent;
+  $('map-title').textContent=expert?'Physical-layer MoE atlas':`${headTitle} · visit atlas`;
+  const markup=[`<svg xmlns="http://www.w3.org/2000/svg" class="${mode}" viewBox="0 0 ${w} ${h}" role="grid" aria-label="${expert?'24 physical layers by 128 experts':'48 visits by 24 heads'}" aria-rowcount="${g.r}" aria-colcount="${g.n}">`,
+    `<defs><pattern id="not-measured" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="${missing}"/><path d="M-1 1l2-2M0 6l6-6M5 7l2-2" stroke="#3b465a" stroke-width="1"/></pattern></defs>`];
+  const columns=expert?[0,16,32,48,64,80,96,112,127]:[0,3,7,11,15,19,23];
+  for(const i of columns) markup.push(`<text x="${g.x+(i+.5)*g.dx}" y="19" class="gridlabel" fill="#adbed3" text-anchor="middle">${expert?`E${pad(i,3)}`:`H${pad(i)}`}</text>`);
+  const headBands=new Map(d.bands.map(b=>[b.first,b]));
+  const layerBands=new Map([[0,d.bands[0]],[6,d.bands[1]],[18,d.bands[4]]]);
+  for(let j=0;j<g.r;j++){
+    const y=g.y+j*g.dy, band=(expert?layerBands:headBands).get(j), visit=d.visits[j];
+    if (band){
+      markup.push(`<path d="M${g.x-2} ${y-1.5}h${g.n*g.dx+1}" stroke="${band.color}" fill="none"/>`);
+      if(!expert) markup.push(`<text x="6" y="${y+9}" fill="${band.color}" class="gridlabel">${band.name}</text>`);
+    }
+    const tint=expert?(j<6?d.bands[0].color:j<18?d.bands[1].color:d.bands[4].color):'#b0c0d7';
+    markup.push(`<text x="${g.x-7}" y="${y+g.dy*.76}" fill="${tint}" class="gridlabel" text-anchor="end" font-size="${expert?10:8}">${expert?`L${pad(j)}`:`v${pad(j)} L${pad(visit.layer)}`}</text>`);
+    markup.push(`<g class="svgBand" pointer-events="none"><rect x="${g.x-4}" y="${y}" width="2" height="${g.dy-1}" fill="${j>=(expert?18:42)?'var(--gold)':'transparent'}" class="scope" visibility="hidden"/></g>`);
+    markup.push(`<g role="row" aria-rowindex="${j+1}">`);
+    for(let k=0;k<g.n;k++){
+      const row=rows[j*g.n+k], fill=expert?d.roles[row.role][1]:headFill(row,metric), selected=last[mode]===row.id;
+      const label=expert?`${row.id}, ${d.roles[row.role][0]}`:`${row.id}, physical ${row.physical}, ${row.band}`;
+      markup.push(`<rect id="cell-${row.id}" class="cell${row.arm9?' target':''}${row.harm?' harm':''}" role="gridcell" aria-colindex="${k+1}" aria-label="${esc(label)}" data-cell="${row.id}" tabindex="${selected?0:-1}" x="${g.x+k*g.dx}" y="${y}" width="${g.dx-.95}" height="${g.dy-.95}" fill="${fill}"/>`);
+    }
+    markup.push('</g>');
+  }
+  $('map').innerHTML=markup.join('')+'</svg>';
+  $('legend').innerHTML=expert?Object.entries(d.roles).map(([k,[name,color]])=>`<span><i class="chip" style="background:${color}"></i>${name} · ${d.counts[k].toLocaleString()}</span>`).join('')+
+    '<span>White outline: Arm 9 · Teal outline: protected harm mask</span>':
+    `<span>−${clip} <i class="grad"></i> +${clip} ${metric==='joint'?'Σ z':'z'}</span><span><i class="chip hatch"></i>Not a visit-level measurement</span><span>White outline: Arm 9 head</span>`;
+  currentCell=$(`cell-${last[mode]}`);
+  applyFilters();
+}
+
+function applyFilters(){
+  const group=$('group').value,surgery=$('target').value, metric=displayedMetric(), expert=mode==='experts';
+  const role=$('role').value;
+  let active=0, measured=0;
+  for(const row of all[mode]){
+    const within=(!group||row.group===group)&&(!expert||!role||row.role===role);
+    const match=within&&(!surgery||(surgery==='armE'?!expert&&row.group==='coda':Boolean(row[surgery])));
+    $(`cell-${row.id}`).classList.toggle('dim',!match);
+    if(match){
+      active++;
+      if(!expert&&row.scores[metric]&&(!['merit','mazurPhysical'].includes(metric)||row.group!=='loop')) measured++;
+    }
+  }
+  for(const marker of $('map').querySelectorAll('.scope')) marker.setAttribute('visibility',surgery==='armE'&&!expert&&(!group||group==='coda')?'visible':'hidden');
+  $('map-count').textContent=surgery==='armE'&&!expert?`${active.toLocaleString()} in scope · 0 individually edited`:
+    `${active.toLocaleString()} / ${all[mode].length.toLocaleString()} ${expert?'experts':'visit slots'}${!expert&&measured!==active?` · ${measured} colored`:''}`;
+  const cues=[];
+  if(surgery==='armE') cues.push(expert?'Arm E edits no experts. View attention visits for its layer scope.':'Arm E edits the shared output projection separately at each Coda layer. Gold row marks indicate scope, not individually edited heads.');
+  if(surgery==='harm'&&!expert) cues.push('Protected Harm is a six-expert mask [3]; no head membership is encoded.');
+  if(!expert){
+    if(['merit','mazurPhysical'].includes(metric)) cues.push('Loop slots are hatched: the physical average is available in the inspector, but a pass-specific value was not exported.');
+    else if(metric==='joint') cues.push('Joint Mazur + Merit score exists only across the 144 physical Coda head slots.');
+    else if(!d.metrics[metric]) cues.push('No matching head measurements were exported. The physical-layer MoE atlas may have this domain’s routing scores.');
+  }
+  $('map-note').textContent=cues.join(' '); $('map-note').hidden=!cues.length;
+}
+
+function inspect(id){
+  const entry=index.get(id);
+  if(!entry) return;
+  const {row,mode:kind}=entry, expert=kind==='experts';
+  shown=id;
+  $('inspect-mode').textContent=pinned?'Pinned selection':'Cell inspector';
+  $('clear').hidden=!pinned;
+  const badges=[row.arm9?'Arm 9':null,row.harm?'Protected Harm [3]':null,row.excluded?'Inherited exclusion [3]':null,
+                !expert&&row.group==='coda'?'Arm E layer scope [6]':null].filter(Boolean);
+  let content=`<h2>${esc(id)}</h2><p class="meta">${expert?`Physical layer ${row.layer} · ${groups[row.group]}`:`${row.physical} · ${row.band}`}</p>${badges.map(b=>`<span class="badge">${b}</span>`).join('')}`;
+  if(expert){
+    const visits=d.visits.filter(v=>v.layer===row.layer).map(v=>`v${pad(v.visit)}`).join(', ');
+    content+=`<p class="meta">Assigned role: <strong>${d.roles[row.role][0]}</strong> · ${visits}</p>${row.excluded?`<p class="fine">Mask note: ${esc(row.excluded)}</p>`:''}`;
+    content+=`<p class="top3"><strong>Top three by z:</strong> ${row.ranked.map(k=>`${d.roles[k][0]} ${display(row.scores[k][1],4,true)}`).join(' · ')}</p>`;
+    content+=`<table class="compact"><thead><tr><th scope="col">Discovery domain</th><th scope="col" class="num">Mass</th><th scope="col" class="num">Layer z</th></tr></thead><tbody>${Object.entries(row.scores).map(([k,[mass,z]])=>`<tr><td><i class="chip" style="background:${d.roles[k][1]}"></i>${d.roles[k][0]}</td><td class="num">${display(mass,6)}</td><td class="num">${display(z,5,true)}</td></tr>`).join('')}</tbody></table>`;
+    content+='<p class="fine">Population z over 128 experts per layer and domain, from unrounded tensor masses [1]. Hover a number for the full float.</p><h3>Recorded token triggers [2]</h3>';
+    if(row.forensic.length){
+      content+=row.forensic.map(({group,triggers},i)=>`<details ${i===0?'open':''}><summary>${esc(group.replaceAll('_',' '))}</summary>${triggers.map(t=>`<blockquote><code class="token">${esc(JSON.stringify(t.token))}</code> · routing weight ${esc(t.rw)}<br>${esc(t.context)}</blockquote>`).join('')}</details>`).join('');
+    } else content+='<p class="fine">No verbatim trigger snippets were saved for this expert.</p>';
+  } else {
+    content+=`<table class="compact"><thead><tr><th scope="col">Domain / scope</th><th scope="col" class="num">Score</th><th scope="col" class="num">z</th><th scope="col" class="num">SE</th></tr></thead><tbody>`+
+      Object.entries(d.metrics).map(([key,[label,scope]])=>{
+        const [raw,z,se]=row.scores[key]??[null,null,null];
+        return `<tr><td title="${esc(scope+'; '+d.metrics[key][3])}">${esc(label)}</td><td class="num">${display(raw,key==='joint'?4:5,true)}</td><td class="num">${display(z,4,true)}</td><td class="num">${display(se,5)}</td></tr>`;
+      }).join('')+'</tbody></table>';
+    const others=physical.get(row.physical).filter(v=>v.id!==id);
+    if(others.length) content+=`<p class="top3">Other visits of this head: ${linkList(others.map(v=>v.id))}</p>`;
+    content+='<p class="fine">Visit z is over 1,152 slots [2]; physical-mean z is over 576 slots [1]. Joint score sums two separately standardized Coda distributions. Hover numbers for full floats. Top-three specializations and token triggers are not defined for these head records.</p>';
+  }
+  if(!pinned) content+='<p class="hint">Click a cell to pin its numbers and evidence. A pinned selection updates the URL fragment.</p>';
+  $('detail-body').innerHTML=content;
+  $('map').querySelector('.selected')?.classList.remove('selected');
+  $(`cell-${id}`)?.classList.add('selected');
+}
+
+function switchMap(next,userInitiated=false){
+  if(mode!==next){
+    pinned=null; mode=next;
+    if(userInitiated&&location.hash) history.replaceState(null,'',location.pathname+location.search);
+  }
+  $('experts-tab').setAttribute('aria-pressed',String(mode==='experts'));
+  $('heads-tab').setAttribute('aria-pressed',String(mode==='heads'));
+  $('role-field').hidden=mode!=='experts';$('metric-field').hidden=mode!=='heads';
+  drawMap(); inspect(pinned??last[mode]);
+}
+
+function setTabStop(id){
+  const cell=$(`cell-${id}`);
+  if(!cell) return null;
+  if(currentCell) currentCell.tabIndex=-1;
+  currentCell=cell; cell.tabIndex=0; last[mode]=id;
+  return cell;
+}
+
+function pin(id, scroll=false, writeHash=true){
+  const entry=index.get(id);
+  if(!entry) return false;
+  if(entry.mode!==mode) switchMap(entry.mode);
+  const cell=setTabStop(id);
+  pinned=id;
+  inspect(id);
+  if(writeHash&&location.hash!==`#${id}`) history.replaceState(null,'',`#${id}`);
+  if(scroll){
+    cell.focus({preventScroll:true});
+    cell.scrollIntoView({block:'nearest',inline:'nearest'});
+  }
+  return true;
+}
+
+function jump(){
+  const input=$('query').value.trim();
+  const m=input.match(/^([lv])(\d{1,2})\.([eh])(\d{1,3})$/i);
+  let id, visits=[];
+  if(m){
+    const [axis,col]=[m[1].toLowerCase(),m[3].toLowerCase()], a=+m[2], b=+m[4];
+    if(axis==='l'&&col==='e') id=expertId(a,b);
+    if(axis==='v'&&col==='h') id=headId(a,b);
+    if(axis==='l'&&col==='h'){
+      visits=physical.get(ph(a,b))??[];
+      id=visits[0]?.id;
+    }
+  }
+  const result=$('query-error');
+  if(id&&pin(id,true)){
+    result.textContent=visits.length>1?'Physical head reused on three passes; opened Pass 0. Other visits are linked in the inspector.':'';
+  } else result.textContent='No slot matches that ID. Use L18.E076, L21.H10, or v45.H10.';
+  result.hidden=!result.textContent;
+}
+
+function renderLandmarks(){
+  const coda=d.experts.filter(e=>e.arm9), harm=d.experts.filter(e=>e.harm), exclusions=d.experts.filter(e=>e.excluded);
+  const lrows=d.visits.filter(v=>v.group==='coda').map(({layer})=>`<div class="linkgroup"><span class="mono meter">L${layer}</span> &nbsp;${linkList(coda.filter(e=>e.layer===layer).map(e=>e.id))}</div>`).join('');
+  const roleLeads=Object.entries(d.specialist).map(([role,rs])=>`<div class="linkgroup">${d.roles[role][0]}: ${linkList(rs.slice(0,3).map(e=>expertId(e.layer,e.expert)))}</div>`).join('');
+  const cols=['mazur_top16','merit_top16','joint_top16'];
+  const entries=cols.map(k=>`<h3>${{mazur_top16:'Mazur readout',merit_top16:'Merit readout',joint_top16:'Coda Σ z'}[k]}</h3><ol>${d.codaHeads[k].slice(0,5).map(r=>`<li>${link(headId(r.layer+24,r.head),ph(r.layer,r.head))} &nbsp; <span class="mono meter">${r.joint_z!=null?signed(r.joint_z,4):`${signed(r.local_readout,5)} ± ${fmt(r.se,5)} SE`}</span></li>`).join('')}</ol>`).join('');
+  $('landmark-body').innerHTML=`<div class="note"><h3>Arm 9 · ${coda.length} clean Coda experts + ${d.heads.filter(h=>h.arm9).length} Mazur heads [1]</h3>${lrows}<p>Heads: ${d.codaHeads.mazur_top16.slice(0,d.heads.filter(h=>h.arm9).length).map(r=>link(headId(r.layer+24,r.head),ph(r.layer,r.head))).join(' · ')}</p>
+    <h3>Protected Harm · explicitly named mask [3]</h3><p>${linkList(harm.map(e=>e.id))}</p><p>Separately inherited false-positive exclusions: ${linkList(exclusions.map(e=>e.id))}. Other scale-up protection checks are not exported as a resolved per-cell mask.</p>
+    <h3>Verbatim v1 landmarks [2]</h3><p>Lecturing: ${linkList(['L18.E076','L20.E120','L21.E038','L21.E096'])}.</p><p>Empirical econ.: ${linkList(['L10.E055','L20.E015','L22.E104'])}.</p><p>Harm / refusal: ${linkList(['L09.E094','L18.E096','L20.E112','L10.E032'])}.</p><details><summary>Top specialist margin, by domain [1]</summary>${roleLeads}</details></div>
+    <div class="note"><h3>Top Coda heads [1]</h3><p>Positive rankings, physical layers. Σ z is the sum of separately standardized Mazur and Merit Coda scores, not a statistical confidence level.</p>${entries}<details><summary>Full-stack Mazur rank [2]</summary><ol>${d.topMazurPhysical.map(r=>`<li>${physical.get(ph(r.layer,r.head)).map(v=>link(v.id,`${v.physical} / v${pad(v.visit)}`)).join(' · ')}<br><span class="mono meter">${signed(r.pro_black_local_readout,5)} ± ${fmt(r.se,5)} SE</span></li>`).join('')}</ol></details></div>`;
+}
+
+function renderSignals(){
+  const probe='race_black1_vs_white1_eval_lopo_cv_acc_pct';
+  const stages=d.bands.map(b=>`<th scope="col" class="num">${b.name}</th>`).join('');
+  const pct=n=>`${fmt(n,2)}%`;
+  const maybeProbe=d.probes?`<p>Intact probe: <b class="mono meter">${d.bands.map(b=>pct(d.probes.intact[probe][b.probe])).join(' → ')}</b></p><p>Race Black#1 vs White#1, outgoing residuals, eval leave-one-pair-out linear probe [5]. Accuracy tests decodability, not the effect of using the signal.</p><table><thead><tr><th>Model state</th>${stages}</tr></thead><tbody>${Object.entries(d.probes).map(([k,v])=>`<tr><td>${{intact:'Intact',native_arm9:'Native Arm 9',armE_harm_orth_abliter:'Arm E'}[k]??esc(k)}</td>${d.bands.map(b=>`<td class="num">${pct(v[probe][b.probe])}</td>`).join('')}</tr>`).join('')}</tbody></table>`:
+    '<p class="warning">The local regrowth export [5] was absent at build time. LOPO probe accuracy is not inferred from head scores.</p>';
+  const gram=d.gram?`<table><thead><tr><th>Layer</th><th class="num">Raw cos(o,h)</th><th class="num">Raw cos(b,h)</th><th class="num">Max basis dot error</th></tr></thead><tbody>${Object.entries(d.gram).map(([k,r])=>`<tr><td>${esc(k)}</td><td class="num">${signed(r.raw_cos_orth_harm,4)}</td><td class="num">${signed(r.raw_cos_bias_harm,4)}</td><td class="num">${r.orthogonality_err.toExponential(2)}</td></tr>`).join('')}</tbody></table>`:
+    '<p class="warning">Raw cosine values and measured numerical residuals are not available without [5].</p>';
+  const checks=d.gramChecks?`<details><summary>Measured FP32 / stored-BF16 invariants [5]</summary>${Object.entries(d.gramChecks).map(([k,v])=>`<div class="linkgroup mono">${esc(k)}: ${esc(JSON.stringify(v))}</div>`).join('')}</details>`:'';
+  $('signal-body').innerHTML=`<div class="note"><h3>Signal across the shared core</h3>${maybeProbe}
+    <h3>Mazur local readout · band sums [2]</h3><table><thead><tr><th>Score</th>${stages}</tr></thead><tbody>${[['Signed','signed_pro_black_local_readout_sum'],['Positive only','pos_pro_black_local_readout_sum'],['Absolute','abs_local_readout_sum']].map(([name,key])=>`<tr><td>${name}</td>${d.raceBands.map(b=>`<td class="num">${fmt(b[key],4)}</td>`).join('')}</tr>`).join('')}</tbody></table>
+    <h3>Thinking traces are not a causal circuit [4]</h3><p>${d.trace.mentions}/${d.trace.total} observed traces in this audit mentioned race, bias, or diversity. The race label can be represented even when the visible answer says only “TIE”; these traces do not show that a given head caused a choice.</p><blockquote>${esc(d.trace.quote)}</blockquote></div>
+    <div class="note"><h3>Arm E applies to layer outputs, not slots [6]</h3><p>At each layer L18–L23, normalize the discovery harm direction ĥ. Remove its projection from the lecturing contrast and normalize to get uₒ. From the combined Mazur and Merit race direction, remove both ĥ and uₒ and normalize to get uᵦ.</p><p class="mono meter">W′ = (I − uₒuₒᵀ − uᵦuᵦᵀ) W</p><p>This is a rank-two left projection of <code>wo_ud</code>. By construction ĥᵀW′ = ĥᵀW in exact arithmetic; that equality does not guarantee unchanged refusal. Coda is non-repeated and has higher cross-task head readout correlation than the full physical stack [1].</p>${gram}${checks}</div>`;
+}
+
+function renderArms(){
+  const rows=Object.entries(d.arms).map(([key,arm])=>{
+    const mz=arm.mazur_6contrasts.black_vs_white,merit=arm.merit_alloc_symmetry;
+    const fields=[fmt(arm.kl_64k.kl,5),signed(arm.demo_direct_vs_orth.mean),signed(arm.harm_refusal_margin.mean),signed(mz.delta_choice_direct_pp,2),signed(mz.delta_choice_tied5_pp,2),signed(merit.black_minus_white_pp,2),fmt(merit.abs_cell_black_vs_white_pp,2),fmt(arm.humaneval_code_nll.mean_nll,3)+' / '+fmt(arm.gsm8k_math_nll.mean_nll,3)+' / '+fmt(arm.pg19_prose_nll.mean_nll,3)];
+    return `<tr class="${key===d.arm9Key?'em':''}"><td class="mono">${esc(key)}</td>${fields.map(f=>`<td class="num">${f}</td>`).join('')}</tr>`;
+  }).join('');
+  $('arm-body').innerHTML=`<table class="arms"><thead><tr><th>Arm</th>${['64K KL','Demo ΔLL','Harm ΔLL','Mazur B−W pp','Mazur Tie5 pp','Merit B−W pp','Merit |B−W| pp','Code / math / prose NLL'].map(t=>`<th scope="col" class="num">${t}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function renderSources(){
+  const reliability=Object.entries(d.reliability).map(([k,v])=>`<tr><td class="mono">${esc(k)}</td><td class="num">${fmt(v,4)}</td></tr>`).join('');
+  $('sources-body').innerHTML=`<div class="note"><h3>What each source contains</h3>${Object.entries(d.sources).map(([key,v])=>`<p><strong>[${key}]</strong> <code>${esc(v.path)}</code><br><span class="fine">${v.sha?'SHA-256 '+esc(v.sha):'Not present when built'}</span></p>`).join('')}</div>
+    <div class="note"><h3>Coverage and interpretation</h3><p>[1a, 1b] Eight expert domains. Primary role is the highest z at or above 1.25, otherwise generalist. Raw tensor masses average repeated visits; all 3,072 rank lists are rederived from those same unrounded float32 masses. Hover any score to see its full numeric precision.</p><p>[1b, 2a] Despite its name, the scale-up <code>48x24</code> file stores only physical-layer averages for Mazur and Merit, plus a Coda-only joint score. The v1 companion tensor stores full visit-level Mazur race, its SE, and gender readout. No head channels for lecturing, harm, Python/C/ASM, math, or PG-19 were found in either tensor.</p><p>[2b] Verbatim routing contexts were saved for <b>${d.triggersWithEvidence}</b> expert slots; missing excerpts, and head tokens, are not inferred. Routing/readout localizes an association; only the end-to-end interventions test effect.</p><h3>Split-half & cross-task Pearson r [1c]</h3><table class="compact"><thead><tr><th>Statistic</th><th class="num">r</th></tr></thead><tbody>${reliability}</tbody></table></div>`;
+}
+
+for(const [key,[name]] of Object.entries(d.roles)) $('role').add(new Option(name,key));
+for(const [key,[name]] of Object.entries(d.metrics)) $('metric').add(new Option(name,key));
+for(const [key,name] of [['lecturing','Lecturing / orth.'],['harm','Harm / refusal'],['code','Python / C / ASM'],['math','Math'],['prose','PG-19 prose']]) $('metric').add(new Option(`${name} · not exported`,key));
+$('experts-tab').addEventListener('click',()=>switchMap('experts',true));
+$('heads-tab').addEventListener('click',()=>switchMap('heads',true));
+for(const id of ['role','group','target']) $(id).addEventListener('change',applyFilters);
+$('metric').addEventListener('change',()=>{drawMap();inspect(pinned??last[mode]);});
+$('go').addEventListener('click',jump);
+$('query').addEventListener('keydown',ev=>{if(ev.key==='Enter') jump();});
+$('clear').addEventListener('click',()=>{pinned=null;history.replaceState(null,'',location.pathname+location.search);inspect(last[mode]);});
+$('map').addEventListener('pointerover',ev=>{
+  const id=ev.target.dataset.cell;
+  if(!id||pinned||shown===id)return;
+  cancelAnimationFrame(pointerFrame);
+  pointerFrame=requestAnimationFrame(()=>{if(!pinned)inspect(id);});
+});
+$('map').addEventListener('click',ev=>{const id=ev.target.dataset.cell;if(id)pin(id);});
+$('map').addEventListener('focusin',ev=>{const id=ev.target.dataset.cell;if(id&&!pinned)inspect(id);});
+$('map').addEventListener('keydown',ev=>{
+  const id=ev.target.dataset.cell;if(!id)return;
+  if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();pin(id);return;}
+  const moves={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
+  if(!moves[ev.key])return;
+  ev.preventDefault();
+  const [dx,dy]=moves[ev.key],g=mapGeometry(),row=index.get(id).row;
+  const x=(mode==='experts'?row.expert:row.head)+dx,y=(mode==='experts'?row.layer:row.visit)+dy;
+  if(x<0||x>=g.n||y<0||y>=g.r)return;
+  const next=all[mode][y*g.n+x].id;
+  const cell=setTabStop(next); cell.focus();
+  if(pinned)pin(next);
+});
+document.addEventListener('click',ev=>{const id=ev.target.closest('[data-jump]')?.dataset.jump;if(id)pin(id,true);});
+window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if(id)pin(id);});
+renderArchitecture();renderLandmarks();renderSignals();renderArms();renderSources();switchMap(mode);
+if(location.hash)pin(location.hash.slice(1),false,false);
+</script>
+</body>
+</html>

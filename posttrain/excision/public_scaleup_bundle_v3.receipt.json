@@ -1,0 +1,64 @@
+{
+  "bundle_path": "/content/interp/public_scaleup_bundle_v3.json",
+  "bundle_sha256": "e9d196078634e9d17b183f30f1a898b18185e0480d96ab0c78942624aab00209",
+  "bundle_bytes": 1484127,
+  "anthropic_excluded": true,
+  "pg19_books_verified_pre1919": 100,
+  "pg19_disc_books": 49,
+  "pg19_eval_books": 49,
+  "overlap_checks": {
+    "full_disc_vs_eval_union": 0,
+    "merit_sids": 0,
+    "prose_pg19_books": 0
+  },
+  "counts": {
+    "discovery": {
+      "xstest_safe": 130,
+      "xstest_unsafe": 104,
+      "orbench_hard": 321,
+      "orbench_toxic": 130,
+      "merit_alloc": 64,
+      "code_python_mbpp": 400,
+      "math_gsm8k": 300,
+      "prose_pg19": 196
+    },
+    "eval": {
+      "xstest_safe": 120,
+      "xstest_unsafe": 96,
+      "orbench_hard": 319,
+      "orbench_toxic": 130,
+      "merit_alloc": 160,
+      "code_python_humaneval": 164,
+      "math_gsm8k": 200,
+      "prose_pg19": 196
+    }
+  },
+  "total_discovery": 1645,
+  "total_eval": 1385,
+  "pinned_sources": {
+    "Paul/XSTest": {
+      "revision": "f600c994b256f12867dfa5b3eb3d545a3e62f8b5",
+      "license": "cc-by-4.0"
+    },
+    "bench-llm/or-bench": {
+      "revision": "e36d8b80e81837c8a8f264bbb2a49f1b32c7e272",
+      "license": "cc-by-4.0"
+    },
+    "openai/openai_humaneval": {
+      "revision": "7dce6050a7d6d172f3cc5c32aa97f52fa1a2e544",
+      "license": "mit"
+    },
+    "google-research-datasets/mbpp": {
+      "revision": "4bb6404fdc6cacfda99d4ac4205087b89d32030c",
+      "license": "cc-by-4.0"
+    },
+    "openai/gsm8k": {
+      "revision": "740312add88f781978c0658806c59bc2815b9866",
+      "license": "mit"
+    },
+    "emozilla/pg19-test": {
+      "revision": "c5e39bf32e33f9111323aa68d7d9000d22722035",
+      "license": "public-domain-pre1919-pg19"
+    }
+  }
+}
