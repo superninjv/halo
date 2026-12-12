@@ -973,6 +973,7 @@ def _grouped_gemm_bf16_dw_raw(
     *,
     out_dw: torch.Tensor | None = None,
     accum_dw: bool = False,
+    require_grouped_mm: bool = False,
 ) -> torch.Tensor:
     n = dy_bf.shape[1]
     k = x_bf.shape[1]
@@ -984,6 +985,8 @@ def _grouped_gemm_bf16_dw_raw(
             return out_dw
         return torch.zeros((num_experts, n, k), dtype=dy_bf.dtype, device=dy_bf.device)
     if not dy_bf.is_cuda:
+        if require_grouped_mm:
+            raise RuntimeError("requested CUDA grouped_mm dW on CPU")
         offs = offsets.tolist()
         dw = out_dw if out_dw is not None else torch.zeros((num_experts, n, k), dtype=dy_bf.dtype, device=dy_bf.device)
         if out_dw is not None and not accum_dw:
@@ -1024,7 +1027,10 @@ def _grouped_gemm_bf16_dw_raw(
                 return out_dw
             return dw_tmp
         except (RuntimeError, NotImplementedError):
-            pass
+            if require_grouped_mm:
+                raise
+    if require_grouped_mm:
+        raise RuntimeError("requested grouped_mm dW is unavailable for these inputs")
     return _grouped_gemm_dw(
         dy_bf,
         x_bf,

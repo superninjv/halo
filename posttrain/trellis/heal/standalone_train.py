@@ -19,11 +19,13 @@ from __future__ import annotations
 import argparse
 import gc
 import hashlib
+import io
 import json
 import logging
 import math
 import os
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -44,8 +46,336 @@ from heal.recipe import build_role_weight_table, build_text_weight_table, comput
 from heal.standalone_model import LONG_SEQ_THRESHOLD, PackedBatchMeta, StageEMA, StandaloneInklingStage
 from heal.turboquant_kv import TurboQuantKVConfig
 from heal.windows import PackedWindows
+from reference.config import TextConfig, parse_text_config_bytes
+from reference.model import CHECKPOINT_FILE
 
 logger = logging.getLogger(__name__)
+
+
+# ========================================================================================
+# 0. Pinned In-Memory T3 Teacher Sculptor (`Loop50_Coda100_wo_ud`, L6..L23)
+# ========================================================================================
+
+TEACHER_SCULPTOR_T3_PRESET = "Loop50_Coda100_wo_ud"
+TEACHER_SCULPTOR_T3_BASIS_SHA256 = "441bf265d85ada855fcefd1f83e443535da802436ddf7e98783d4d3aead0b275"
+TEACHER_SCULPTOR_T3_BASE_CKPT_SHA256 = "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1"
+TEACHER_SCULPTOR_T3_BASE_CONFIG_SHA256 = "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2"
+TEACHER_SCULPTOR_T3_LOOP_LAYERS = tuple(range(6, 18))
+TEACHER_SCULPTOR_T3_CODA_LAYERS = tuple(range(18, 24))
+TEACHER_SCULPTOR_T3_LOOP_ALPHA = 0.5
+TEACHER_SCULPTOR_T3_CODA_ALPHA = 1.0
+
+
+def build_teacher_sculptor_contract(basis_path: Path | None) -> dict[str, Any]:
+    """Canonical deterministic teacher-sculptor identity for resume & provenance enforcement."""
+    if basis_path is None:
+        return {"enabled": False}
+    return {
+        "enabled": True,
+        "preset": TEACHER_SCULPTOR_T3_PRESET,
+        "basis_sha256": TEACHER_SCULPTOR_T3_BASIS_SHA256,
+        "base_ckpt_sha256": TEACHER_SCULPTOR_T3_BASE_CKPT_SHA256,
+        "base_config_sha256": TEACHER_SCULPTOR_T3_BASE_CONFIG_SHA256,
+        "loop_alpha": TEACHER_SCULPTOR_T3_LOOP_ALPHA,
+        "coda_alpha": TEACHER_SCULPTOR_T3_CODA_ALPHA,
+        "layers_edited": list(TEACHER_SCULPTOR_T3_LOOP_LAYERS) + list(TEACHER_SCULPTOR_T3_CODA_LAYERS),
+    }
+
+
+def _normalize_nofollow_parts(path: Path) -> list[str]:
+    """Validate path contains no '..' traversal and return root-anchored lexical components."""
+    if ".." in path.parts:
+        raise RuntimeError(f"Refusing parent traversal '..' in path: {path}")
+    raw = Path(os.path.join(os.getcwd(), str(path))) if not path.is_absolute() else path
+    if ".." in raw.parts:
+        raise RuntimeError(f"Refusing parent traversal '..' in path: {raw}")
+    if raw.anchor != "/":
+        raise RuntimeError(f"Expected POSIX root-anchored path, got: {raw}")
+    return [part for part in raw.parts[1:] if part not in ("", ".")]
+
+
+def _open_dir_fd_nofollow(path: Path) -> int:
+    """Walk every path component from '/' with O_DIRECTORY|O_NOFOLLOW and return pinned dir_fd."""
+    parts = _normalize_nofollow_parts(path)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _open_regular_file_fd_nofollow(path: Path) -> int:
+    """Open a non-empty regular file via root-anchored O_DIRECTORY|O_NOFOLLOW component walk."""
+    parts = _normalize_nofollow_parts(path)
+    if not parts:
+        raise FileNotFoundError(f"Expected file path, got root directory: {path}")
+    parent_parts, fname = parts[:-1], parts[-1]
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parent_parts:
+            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        fd = os.open(fname, file_flags, dir_fd=cur_fd)
+    finally:
+        os.close(cur_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            raise FileNotFoundError(f"Expected non-empty regular file: {path}")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _read_regular_file_bytes_nofollow(path: Path) -> bytes:
+    """Read a non-empty regular file once using a root-anchored O_NOFOLLOW component walk."""
+    fd = _open_regular_file_fd_nofollow(path)
+    with os.fdopen(fd, "rb") as fh:
+        return fh.read()
+
+
+def _open_and_verify_shipped_base_for_t3(shipped_dir: Path) -> tuple[TextConfig, int]:
+    """Authenticate `config.json` and `CHECKPOINT_FILE` on THIS rank via pinned dir_fd & return (TextConfig, ckpt_fd).
+
+    Binds both config parsing and `safe_open('/proc/self/fd/<ckpt_fd>')` directly to the exact
+    inodes/bytes verified on this rank — preventing double-sculpting, pathname TOCTOU, and
+    cross-node base mismatches. Caller MUST close `ckpt_fd` in a `finally:` block.
+    """
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = _open_dir_fd_nofollow(shipped_dir)
+    ckpt_fd: int | None = None
+    try:
+        # 1. Read & SHA-256 verify config.json once from pinned dir_fd, then parse those exact bytes.
+        cfg_fd = os.open("config.json", file_flags, dir_fd=dir_fd)
+        cfg_fd_unowned = True
+        try:
+            cfg_st = os.fstat(cfg_fd)
+            if not stat.S_ISREG(cfg_st.st_mode) or cfg_st.st_size <= 0:
+                raise FileNotFoundError(f"Expected non-empty regular config.json in {shipped_dir}")
+            cfg_fd_unowned = False
+            with os.fdopen(cfg_fd, "rb") as cfh:
+                cfg_bytes = cfh.read()
+        finally:
+            if cfg_fd_unowned:
+                os.close(cfg_fd)
+        cfg_sha = hashlib.sha256(cfg_bytes).hexdigest()
+        if cfg_sha != TEACHER_SCULPTOR_T3_BASE_CONFIG_SHA256:
+            raise RuntimeError(
+                f"T3 teacher sculptor requires pinned base config.json SHA-256 "
+                f"{TEACHER_SCULPTOR_T3_BASE_CONFIG_SHA256}, got {cfg_sha}"
+            )
+        verified_config = parse_text_config_bytes(cfg_bytes)
+
+        # 2. Open CHECKPOINT_FILE from the same pinned dir_fd, stream-hash it, and retain open fd for safe_open.
+        ckpt_fd = os.open(CHECKPOINT_FILE, file_flags, dir_fd=dir_fd)
+        ckpt_st = os.fstat(ckpt_fd)
+        if not stat.S_ISREG(ckpt_st.st_mode) or ckpt_st.st_size <= 0:
+            raise FileNotFoundError(f"Expected non-empty regular {CHECKPOINT_FILE} in {shipped_dir}")
+        h = hashlib.sha256()
+        dup_fd = os.dup(ckpt_fd)
+        with os.fdopen(dup_fd, "rb") as mfh:
+            for blk in iter(lambda: mfh.read(1 << 22), b""):
+                h.update(blk)
+        ckpt_sha = h.hexdigest()
+        if ckpt_sha != TEACHER_SCULPTOR_T3_BASE_CKPT_SHA256:
+            raise RuntimeError(
+                f"T3 teacher sculptor requires intact base {CHECKPOINT_FILE} SHA-256 "
+                f"{TEACHER_SCULPTOR_T3_BASE_CKPT_SHA256}, got {ckpt_sha} "
+                f"(refusing to sculpt wrong or already-sculpted checkpoint)"
+            )
+        os.lseek(ckpt_fd, 0, os.SEEK_SET)
+        out_fd = ckpt_fd
+        ckpt_fd = None
+        return verified_config, out_fd
+    finally:
+        os.close(dir_fd)
+        if ckpt_fd is not None:
+            os.close(ckpt_fd)
+
+
+def _run_coordinated(topo: DistTopology, label: str, fn: Any) -> Any:
+    """Execute `fn()` on every rank and synchronize errors globally so no rank strands peers in a collective."""
+    local_val: Any = None
+    local_err: str | None = None
+    try:
+        local_val = fn()
+    except Exception as exc:
+        local_err = f"rank {topo.rank} ({label}): {type(exc).__name__}: {exc}"
+
+    if dist.is_initialized():
+        all_errs: list[str | None] = [None] * dist.get_world_size()
+        dist.all_gather_object(all_errs, local_err)
+        failed = [e for e in all_errs if e is not None]
+        if failed:
+            raise RuntimeError("Coordinated distributed failure: " + " | ".join(failed))
+    elif local_err is not None:
+        raise RuntimeError(local_err)
+    return local_val
+
+
+def _load_and_verify_t3_basis(
+    basis_path: Path,
+    *,
+    hidden_size: int,
+    raw_bytes: bytes | None = None,
+) -> tuple[str, dict[int, dict[str, torch.Tensor]], dict[int, float]]:
+    """Read basis bytes once (O_NOFOLLOW), enforce compiled SHA-256 pin before unpickling, and verify geometry."""
+    if raw_bytes is None:
+        raw_bytes = _read_regular_file_bytes_nofollow(basis_path)
+    got_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if got_sha != TEACHER_SCULPTOR_T3_BASIS_SHA256:
+        raise RuntimeError(
+            f"Teacher sculptor basis SHA-256 mismatch vs compiled T3 pin: "
+            f"got {got_sha}, expected {TEACHER_SCULPTOR_T3_BASIS_SHA256}"
+        )
+
+    payload = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=False)
+    if not isinstance(payload, dict) or "attn_dirs" not in payload or not isinstance(payload["attn_dirs"], dict):
+        raise RuntimeError("Teacher sculptor basis payload missing dict 'attn_dirs'")
+    attn_dirs_raw = payload["attn_dirs"]
+
+    layer_alphas: dict[int, float] = {}
+    for li in TEACHER_SCULPTOR_T3_LOOP_LAYERS:
+        layer_alphas[li] = TEACHER_SCULPTOR_T3_LOOP_ALPHA
+    for li in TEACHER_SCULPTOR_T3_CODA_LAYERS:
+        layer_alphas[li] = TEACHER_SCULPTOR_T3_CODA_ALPHA
+
+    validated: dict[int, dict[str, torch.Tensor]] = {}
+    for li in sorted(layer_alphas):
+        rec = attn_dirs_raw.get(li)
+        if not isinstance(rec, dict):
+            raise RuntimeError(f"Teacher sculptor basis missing layer L{li}")
+        vecs: dict[str, torch.Tensor] = {}
+        for k in ("h_hat", "u_orth", "u_bias"):
+            v = rec.get(k)
+            if not isinstance(v, torch.Tensor) or v.ndim != 1 or int(v.shape[0]) != int(hidden_size):
+                raise RuntimeError(f"Invalid basis vector L{li}.{k}: expected 1D [{hidden_size}]")
+            vf = v.detach().to(device="cpu", dtype=torch.float64)
+            if not bool(torch.isfinite(vf).all().item()):
+                raise RuntimeError(f"Non-finite basis vector L{li}.{k}")
+            vn = float(vf.norm().item())
+            if not math.isfinite(vn) or abs(vn - 1.0) > 1e-5:
+                raise RuntimeError(f"Non-unit basis vector L{li}.{k}: norm={vn}")
+            vecs[k] = vf.float()
+        dot_oh = abs(float((vecs["u_orth"].double() * vecs["h_hat"].double()).sum().item()))
+        dot_bh = abs(float((vecs["u_bias"].double() * vecs["h_hat"].double()).sum().item()))
+        dot_bo = abs(float((vecs["u_bias"].double() * vecs["u_orth"].double()).sum().item()))
+        if not (math.isfinite(dot_oh) and math.isfinite(dot_bh) and math.isfinite(dot_bo)) or max(dot_oh, dot_bh, dot_bo) > 1e-5:
+            raise RuntimeError(f"Basis orthogonality check failed at L{li}: {dot_oh}, {dot_bh}, {dot_bo}")
+        validated[li] = vecs
+    return got_sha, validated, layer_alphas
+
+
+def apply_teacher_sculptor_t3_in_memory(
+    teacher: StandaloneInklingStage,
+    basis_path: Path,
+    *,
+    raw_basis_bytes: bytes | None = None,
+) -> dict[str, Any]:
+    """Project live teacher `wo_ud` buffers in-memory using exact Run 4 T3 CPU-FP32 -> BF16 math.
+
+    Works identically for PP=1 (edits L6..L23) and PP=2 (stage 0 edits L6..L11, stage 1 edits L12..L23).
+    """
+    if not getattr(teacher, "is_teacher", False):
+        raise RuntimeError("apply_teacher_sculptor_t3_in_memory refused to mutate a non-teacher stage!")
+
+    basis_sha, attn_dirs, layer_alphas = _load_and_verify_t3_basis(
+        basis_path,
+        hidden_size=int(teacher.config.hidden_size),
+        raw_bytes=raw_basis_bytes,
+    )
+    expected_wo_shape = (int(teacher.config.hidden_size), int(teacher.config.query_heads * teacher.config.head_size))
+
+    edited_local: list[int] = []
+    max_err_fp32 = 0.0
+    max_harm_fp32 = 0.0
+    max_err_bf16 = 0.0
+    max_harm_bf16 = 0.0
+
+    for li in sorted(teacher.layer_ids):
+        if li not in layer_alphas:
+            continue
+        alpha = float(layer_alphas[li])
+        layer = teacher.layers[str(li)]
+        if getattr(layer, "_fp8_wo", None) is not None:
+            raise RuntimeError(f"Unexpected cached FP8 _fp8_wo on teacher layer L{li}")
+        wo = layer.wo_ud
+        if wo.dtype != torch.bfloat16:
+            raise RuntimeError(f"Expected BF16 dtype for teacher L{li}.wo_ud, got {wo.dtype}")
+        if tuple(wo.shape) != expected_wo_shape:
+            raise RuntimeError(f"Unexpected shape for teacher L{li}.wo_ud: {tuple(wo.shape)}, expected {expected_wo_shape}")
+
+        w_old = wo.detach().to(device="cpu", dtype=torch.float32)
+        if not bool(torch.isfinite(w_old).all().item()):
+            raise RuntimeError(f"Non-finite base teacher wo_ud at L{li}")
+
+        rec = attn_dirs[li]
+        u = torch.stack([rec["u_orth"], rec["u_bias"]], dim=1).float()
+        h = rec["h_hat"].float()
+
+        old_u = u.T @ w_old
+        old_h = h @ w_old
+        old_u_norm = float(old_u.norm().item())
+        old_h_norm = float(old_h.norm().item())
+        if not (math.isfinite(old_u_norm) and math.isfinite(old_h_norm)) or old_u_norm < 1e-8 or old_h_norm < 1e-8:
+            raise RuntimeError(f"Degenerate baseline projection norms at teacher L{li}: u={old_u_norm}, h={old_h_norm}")
+
+        w_new = w_old - alpha * (u @ old_u)
+        if not bool(torch.isfinite(w_new).all().item()):
+            raise RuntimeError(f"Non-finite projected teacher wo_ud at L{li}")
+        want_u = (1.0 - alpha) * old_u
+        err_fp32 = float((u.T @ w_new - want_u).norm().item() / old_u_norm)
+        hdr_fp32 = float((h @ w_new - old_h).norm().item() / old_h_norm)
+        if not (math.isfinite(err_fp32) and math.isfinite(hdr_fp32)) or err_fp32 > 1e-5 or hdr_fp32 > 1e-5:
+            raise RuntimeError(f"FP32 projection check failed at teacher L{li}: err={err_fp32}, harm={hdr_fp32}")
+
+        w_new_bf16 = w_new.to(torch.bfloat16).contiguous()
+        w_bf_f = w_new_bf16.float()
+        if not bool(torch.isfinite(w_bf_f).all().item()):
+            raise RuntimeError(f"Non-finite BF16 projected teacher wo_ud at L{li}")
+        err_bf16 = float((u.T @ w_bf_f - want_u).norm().item() / old_u_norm)
+        hdr_bf16 = float((h @ w_bf_f - old_h).norm().item() / old_h_norm)
+        if not (math.isfinite(err_bf16) and math.isfinite(hdr_bf16)) or err_bf16 > 5e-3 or hdr_bf16 > 5e-3:
+            raise RuntimeError(f"BF16 projection check failed at teacher L{li}: err={err_bf16}, harm={hdr_bf16}")
+
+        with torch.no_grad():
+            wo.copy_(w_new_bf16.to(device=wo.device, dtype=torch.bfloat16))
+        live_cpu = wo.detach().to(device="cpu").contiguous()
+        if not bool(torch.equal(live_cpu.reshape(-1).view(torch.uint8), w_new_bf16.reshape(-1).view(torch.uint8))):
+            raise RuntimeError(f"Teacher L{li}.wo_ud live buffer readback did not match bit-exact projected BF16 tensor!")
+
+        max_err_fp32 = max(max_err_fp32, err_fp32)
+        max_harm_fp32 = max(max_harm_fp32, hdr_fp32)
+        max_err_bf16 = max(max_err_bf16, err_bf16)
+        max_harm_bf16 = max(max_harm_bf16, hdr_bf16)
+        edited_local.append(int(li))
+
+    expected_local = [int(li) for li in sorted(teacher.layer_ids) if li in layer_alphas]
+    if edited_local != expected_local or not edited_local:
+        raise RuntimeError(
+            f"Teacher sculptor local layer coverage mismatch on stage {teacher.stage_id}: "
+            f"edited={edited_local} vs expected={expected_local}"
+        )
+    return {
+        "preset": TEACHER_SCULPTOR_T3_PRESET,
+        "basis_sha256": basis_sha,
+        "stage_id": int(teacher.stage_id),
+        "layers_edited_local": edited_local,
+        "max_err_fp32": max_err_fp32,
+        "max_harm_fp32": max_harm_fp32,
+        "max_err_bf16": max_err_bf16,
+        "max_harm_bf16": max_harm_bf16,
+    }
 
 
 def _resolve_kv_quant_cfg(mode: str, sign_seed: int = 20261201) -> TurboQuantKVConfig | None:
@@ -1696,6 +2026,37 @@ def _verify_step0_byte_identity(input_fit_dir: Path, step0_dir: Path, fit_tag: s
     return checked
 
 
+def compute_pack_source_sha256(source_spec: str) -> str:
+    """Compute a path-independent SHA-256 fingerprint over all pack files referenced by `source_spec`."""
+    entries: list[dict[str, Any]] = []
+    for raw_item in str(source_spec).split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if ":" in item and not Path(item).exists():
+            p_str, w_str = item.rsplit(":", 1)
+        else:
+            p_str, w_str = item, "1"
+        p = Path(p_str.strip())
+        if not p.is_dir():
+            raise FileNotFoundError(f"Pack source directory not found: {p}")
+        file_hashes: dict[str, str] = {}
+        for fp in sorted(p.iterdir(), key=lambda x: x.name):
+            if not fp.is_file() or fp.name.startswith("."):
+                continue
+            h = hashlib.sha256()
+            with open(fp, "rb") as fh:
+                for blk in iter(lambda: fh.read(1 << 22), b""):
+                    h.update(blk)
+            file_hashes[fp.name] = h.hexdigest()
+        if not file_hashes:
+            raise RuntimeError(f"Pack source directory contains no regular files: {p}")
+        entries.append({"files": file_hashes, "weight": str(w_str).strip()})
+    if not entries:
+        raise ValueError(f"Empty pack source_spec: {source_spec!r}")
+    return hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 @torch.no_grad()
 def evaluate_packed_source(
     topo: DistTopology,
@@ -1846,6 +2207,8 @@ def evaluate_packed_source(
     return {
         "tag": tag,
         "label": label,
+        "source_sha256": compute_pack_source_sha256(source_spec),
+        "seq_len": int(seq_len),
         "windows": total_win,
         "tokens": int(tot_pos),
         "kl": mean_kl,
@@ -1936,6 +2299,8 @@ def save_resume_checkpoint(
     codes_frozen: bool,
     dense_output_name: str,
     step0_metrics: dict[str, Any] | None = None,
+    teacher_sculptor: dict[str, Any] | None = None,
+    fit_dir_sha256sums: str | None = None,
     save_offload_state: bool = True,
     keep_last_resume: int = 1,
     rclone_remote: str = "",
@@ -1997,6 +2362,8 @@ def save_resume_checkpoint(
             "max_doc_len": int(max_doc_len),
             "codes_frozen": bool(codes_frozen),
             "step0_metrics": step0_metrics or {},
+            "teacher_sculptor": teacher_sculptor if teacher_sculptor is not None else {"enabled": False},
+            "fit_dir_sha256sums": fit_dir_sha256sums,
             "optimizer": optimizer.state_dict(),
             "ema": ema.state_dict() if ema is not None else None,
             "offload_active": bool(offload_opt is not None and offload_opt.active),
@@ -2043,6 +2410,8 @@ def save_resume_checkpoint(
                     "max_doc_len": int(max_doc_len),
                     "codes_frozen": bool(codes_frozen),
                     "saved_offload_state": bool(save_offload_state and offload_opt is not None and offload_opt.active),
+                    "teacher_sculptor": teacher_sculptor if teacher_sculptor is not None else {"enabled": False},
+                    "fit_dir_sha256sums": fit_dir_sha256sums,
                 },
                 indent=2,
             )
@@ -2103,6 +2472,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--dense-file", type=Path, default=None)
     ap.add_argument("--dense-output-name", type=str, default="dense.fit-attn-b5c-out-b5c-healed.safetensors")
     ap.add_argument("--fit-tag", type=str, default="v945-bw-kkt")
+    ap.add_argument(
+        "--teacher-sculptor-basis",
+        type=Path,
+        default=None,
+        help="Opt-in pinned T3 (Loop50_Coda100_wo_ud) teacher sculptor basis .pt; projects live BF16 teacher wo_ud in-memory on L6..L23 (PP=1/PP=2-safe, SHA-256 verified against intact base checkpoint & basis)",
+    )
     ap.add_argument("--output-dir", type=Path, required=True)
 
     # Data & curriculum.
@@ -2287,21 +2662,50 @@ def main(argv: list[str] | None = None) -> int:
     text_table = build_text_weight_table(weight_settings, topo.device)
 
     # Auto-detect resume checkpoint before constructing models so we load latest exported codes!
+    teacher_sculptor_contract = build_teacher_sculptor_contract(args.teacher_sculptor_basis)
+    fit_sums_path = args.fit_dir / "SHA256SUMS"
+    fit_dir_sha256sums = hashlib.sha256(fit_sums_path.read_bytes()).hexdigest() if fit_sums_path.is_file() else None
     resume_dir: Path | None = None
     resume_meta: dict[str, Any] = {}
     if args.mode == "train" and args.resume:
-        resume_dir = _find_latest_resume(args.output_dir)
-        if resume_dir is not None:
-            resume_meta = json.loads((resume_dir / "meta.json").read_text())
-            if int(resume_meta["pp_size"]) != topo.pp_size or int(resume_meta["dp_size"]) != topo.dp_size:
+        def _load_and_verify_resume() -> tuple[Path | None, dict[str, Any], tuple[Any, ...]]:
+            rdir = _find_latest_resume(args.output_dir)
+            if rdir is None:
+                return None, {}, (None, None, None, None)
+            rmeta = json.loads((rdir / "meta.json").read_text())
+            step_i = int(rmeta["step"])
+            exp_dir_s = str(rmeta["export_dir"])
+            dense_out_s = str(rmeta.get("dense_output_name", ""))
+            if int(rmeta["pp_size"]) != topo.pp_size or int(rmeta["dp_size"]) != topo.dp_size:
                 raise RuntimeError(
-                    f"Cannot resume (DP={resume_meta['dp_size']}, PP={resume_meta['pp_size']}) checkpoint "
+                    f"Cannot resume (DP={rmeta['dp_size']}, PP={rmeta['pp_size']}) checkpoint "
                     f"with (DP={topo.dp_size}, PP={topo.pp_size})"
                 )
-            if topo.is_writer:
-                _verify_export_sha256(Path(resume_meta["export_dir"]))
-            if dist.is_initialized():
-                dist.barrier()
+            saved_ts = rmeta.get("teacher_sculptor", {"enabled": False})
+            if saved_ts != teacher_sculptor_contract:
+                raise RuntimeError(
+                    f"Cannot resume checkpoint with mismatched teacher_sculptor contract: "
+                    f"checkpoint={saved_ts!r} vs current={teacher_sculptor_contract!r}"
+                )
+            saved_fit_sums = rmeta.get("fit_dir_sha256sums")
+            if (saved_fit_sums is not None or fit_dir_sha256sums is not None) and saved_fit_sums != fit_dir_sha256sums:
+                raise RuntimeError(
+                    f"Cannot resume checkpoint from a different or unverified predecessor fit_dir: "
+                    f"checkpoint={saved_fit_sums!r} vs current={fit_dir_sha256sums!r}"
+                )
+            if topo.is_writer or not dist.is_initialized():
+                _verify_export_sha256(Path(exp_dir_s))
+            sig = (rdir.name, step_i, exp_dir_s, dense_out_s)
+            return rdir, rmeta, sig
+
+        resume_dir, resume_meta, resume_sig = _run_coordinated(topo, "verify_resume", _load_and_verify_resume)
+
+        # Ensure ALL ranks agreed on the exact same validated resume signature.
+        if dist.is_initialized():
+            all_sigs: list[Any] = [None] * dist.get_world_size()
+            dist.all_gather_object(all_sigs, resume_sig)
+            if len(set(all_sigs)) != 1:
+                raise RuntimeError(f"Rank disagreement on selected resume checkpoint: {all_sigs!r}")
 
     load_fit_dir = Path(resume_meta["export_dir"]) if resume_dir is not None else args.fit_dir
     load_table_dir = load_fit_dir if resume_dir is not None else (args.table_dir or args.fit_dir)
@@ -2310,7 +2714,11 @@ def main(argv: list[str] | None = None) -> int:
         if (resume_dir is not None and resume_meta.get("dense_output_name"))
         else None
     )
-    load_dense_file = _resolve_dense_file(load_fit_dir, resume_dense if resume_dir is not None else args.dense_file)
+    load_dense_file = _run_coordinated(
+        topo,
+        "resolve_dense_file",
+        lambda: _resolve_dense_file(load_fit_dir, resume_dense if resume_dir is not None else args.dense_file),
+    )
     effective_train_codes = bool(args.train_codes and args.mode == "train" and not resume_meta.get("codes_frozen", False))
     if args.mode == "train" and args.phase3_freeze_step == 0:
         effective_train_codes = False
@@ -2351,50 +2759,148 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     t_load = time.perf_counter()
-    teacher = StandaloneInklingStage(
-        args.shipped_dir,
-        stage_id=topo.stage_id,
-        num_stages=topo.pp_size,
-        is_teacher=True,
-        device=topo.device,
-        activation_checkpointing=False,
-        ac_mode="none",
-        use_fp8=False,
-        fp8_weight_cache="none",
-        bf16_weight_cache="none",
-        kv_quant_cfg=None,
-    )
-    teacher.eval()
+    verified_config: TextConfig | None = None
+    verified_ckpt_fd: int | None = None
+    verified_basis_bytes: bytes | None = None
+    teacher_sculptor_report: dict[str, Any] = dict(teacher_sculptor_contract)
 
-    student = StandaloneInklingStage(
-        args.shipped_dir,
-        stage_id=topo.stage_id,
-        num_stages=topo.pp_size,
-        is_teacher=False,
-        device=topo.device,
-        fit_dir=load_fit_dir,
-        table_dir=load_table_dir,
-        dense_file=load_dense_file,
-        fit_tag=args.fit_tag,
-        train_codes=effective_train_codes,
-        train_scales=(args.train_scales and args.mode == "train"),
-        train_tables=(args.train_tables and args.mode == "train"),
-        train_controllers=(args.train_controllers and args.mode == "train"),
-        train_sconv=(args.train_sconv and args.mode == "train"),
-        train_queries=(args.train_queries and args.mode == "train"),
-        offload_u_lat=(args.offload_u_lat and effective_train_codes),
-        offload_precision=args.offload_precision,
-        offload_gpu_grad_accum=args.offload_gpu_grad_accum,
-        offload_host_owner=topo.is_dp_rank0,
-        cache_indices=args.cache_indices,
-        activation_checkpointing=(args.activation_checkpointing and args.mode == "train"),
-        ac_mode=(args.ac_mode if (args.activation_checkpointing and args.mode == "train") else "none"),
-        save_ac_on_cpu=args.save_ac_on_cpu,
-        use_fp8=student_use_fp8,
-        fp8_weight_cache=args.fp8_weight_cache,
-        bf16_weight_cache=args.bf16_weight_cache,
-        kv_quant_cfg=kv_quant_cfg,
-    )
+    try:
+        if args.teacher_sculptor_basis is not None:
+            def _auth_t3_inputs() -> tuple[bytes, TextConfig, int]:
+                b_bytes = _read_regular_file_bytes_nofollow(args.teacher_sculptor_basis)
+                b_sha = hashlib.sha256(b_bytes).hexdigest()
+                if b_sha != TEACHER_SCULPTOR_T3_BASIS_SHA256:
+                    raise RuntimeError(
+                        f"Teacher sculptor basis SHA-256 mismatch vs compiled T3 pin: "
+                        f"got {b_sha}, expected {TEACHER_SCULPTOR_T3_BASIS_SHA256}"
+                    )
+                v_cfg, v_fd = _open_and_verify_shipped_base_for_t3(args.shipped_dir)
+                return b_bytes, v_cfg, v_fd
+
+            # Hold local fd cleanly so even if another rank fails in _run_coordinated we still close it in finally!
+            _local_ckpt_holder: list[int | None] = [None]
+
+            def _auth_t3_wrapped() -> tuple[bytes, TextConfig]:
+                b_bytes, v_cfg, v_fd = _auth_t3_inputs()
+                _local_ckpt_holder[0] = v_fd
+                return b_bytes, v_cfg
+
+            try:
+                verified_basis_bytes, verified_config = _run_coordinated(topo, "t3_auth_inputs", _auth_t3_wrapped)
+                verified_ckpt_fd = _local_ckpt_holder[0]
+                _local_ckpt_holder[0] = None
+            finally:
+                if _local_ckpt_holder[0] is not None:
+                    os.close(_local_ckpt_holder[0])
+
+        verified_ckpt_path = Path(f"/proc/self/fd/{verified_ckpt_fd}") if verified_ckpt_fd is not None else None
+
+        def _build_teacher() -> StandaloneInklingStage:
+            t_mod = StandaloneInklingStage(
+                args.shipped_dir,
+                stage_id=topo.stage_id,
+                num_stages=topo.pp_size,
+                is_teacher=True,
+                device=topo.device,
+                activation_checkpointing=False,
+                ac_mode="none",
+                use_fp8=False,
+                fp8_weight_cache="none",
+                bf16_weight_cache="none",
+                kv_quant_cfg=None,
+                verified_config=verified_config,
+                verified_ckpt_path=verified_ckpt_path,
+            )
+            t_mod.eval()
+            return t_mod
+
+        teacher = _run_coordinated(topo, "load_teacher", _build_teacher)
+
+        if args.teacher_sculptor_basis is not None:
+            assert verified_basis_bytes is not None
+            local_sculpt = _run_coordinated(
+                topo,
+                "apply_t3_teacher_sculptor",
+                lambda: apply_teacher_sculptor_t3_in_memory(
+                    teacher,
+                    args.teacher_sculptor_basis,
+                    raw_basis_bytes=verified_basis_bytes,
+                ),
+            )
+            if topo.pp_group is not None and dist.is_initialized() and dist.get_world_size(topo.pp_group) > 1:
+                gathered_sculpt: list[dict[str, Any]] = [None] * dist.get_world_size(topo.pp_group)  # type: ignore[list-item]
+                dist.all_gather_object(gathered_sculpt, local_sculpt, group=topo.pp_group)
+            else:
+                gathered_sculpt = [local_sculpt]
+
+            def _check_pp_coverage() -> dict[str, float]:
+                all_edited_layers = [li for rep in gathered_sculpt for li in rep["layers_edited_local"]]
+                want_all_layers = list(TEACHER_SCULPTOR_T3_LOOP_LAYERS) + list(TEACHER_SCULPTOR_T3_CODA_LAYERS)
+                if len(all_edited_layers) != len(want_all_layers) or sorted(all_edited_layers) != want_all_layers:
+                    raise RuntimeError(
+                        f"Cross-PP T3 teacher sculptor coverage mismatch: got {all_edited_layers}, expected {want_all_layers}"
+                    )
+                return {
+                    "max_err_fp32": max(float(rep["max_err_fp32"]) for rep in gathered_sculpt),
+                    "max_harm_fp32": max(float(rep["max_harm_fp32"]) for rep in gathered_sculpt),
+                    "max_err_bf16": max(float(rep["max_err_bf16"]) for rep in gathered_sculpt),
+                    "max_harm_bf16": max(float(rep["max_harm_bf16"]) for rep in gathered_sculpt),
+                }
+
+            teacher_sculptor_report.update(_run_coordinated(topo, "verify_t3_pp_coverage", _check_pp_coverage))
+            if topo.is_writer:
+                logger.info(
+                    "In-memory T3 teacher sculptor ACTIVE (%s, L6..L23, loop=%.2f coda=%.2f): "
+                    "max_err_fp32=%.2e max_harm_fp32=%.2e max_err_bf16=%.4e max_harm_bf16=%.4e",
+                    TEACHER_SCULPTOR_T3_PRESET,
+                    TEACHER_SCULPTOR_T3_LOOP_ALPHA,
+                    TEACHER_SCULPTOR_T3_CODA_ALPHA,
+                    teacher_sculptor_report["max_err_fp32"],
+                    teacher_sculptor_report["max_harm_fp32"],
+                    teacher_sculptor_report["max_err_bf16"],
+                    teacher_sculptor_report["max_harm_bf16"],
+                )
+
+        if verified_ckpt_fd is not None:
+            os.lseek(verified_ckpt_fd, 0, os.SEEK_SET)
+
+        def _build_student() -> StandaloneInklingStage:
+            return StandaloneInklingStage(
+                args.shipped_dir,
+                stage_id=topo.stage_id,
+                num_stages=topo.pp_size,
+                is_teacher=False,
+                device=topo.device,
+                fit_dir=load_fit_dir,
+                table_dir=load_table_dir,
+                dense_file=load_dense_file,
+                fit_tag=args.fit_tag,
+                train_codes=effective_train_codes,
+                train_scales=(args.train_scales and args.mode == "train"),
+                train_tables=(args.train_tables and args.mode == "train"),
+                train_controllers=(args.train_controllers and args.mode == "train"),
+                train_sconv=(args.train_sconv and args.mode == "train"),
+                train_queries=(args.train_queries and args.mode == "train"),
+                offload_u_lat=(args.offload_u_lat and effective_train_codes),
+                offload_precision=args.offload_precision,
+                offload_gpu_grad_accum=args.offload_gpu_grad_accum,
+                offload_host_owner=topo.is_dp_rank0,
+                cache_indices=args.cache_indices,
+                activation_checkpointing=(args.activation_checkpointing and args.mode == "train"),
+                ac_mode=(args.ac_mode if (args.activation_checkpointing and args.mode == "train") else "none"),
+                save_ac_on_cpu=args.save_ac_on_cpu,
+                use_fp8=student_use_fp8,
+                fp8_weight_cache=args.fp8_weight_cache,
+                bf16_weight_cache=args.bf16_weight_cache,
+                kv_quant_cfg=kv_quant_cfg,
+                verified_config=verified_config,
+                verified_ckpt_path=verified_ckpt_path,
+            )
+
+        student = _run_coordinated(topo, "load_student", _build_student)
+    finally:
+        if verified_ckpt_fd is not None:
+            os.close(verified_ckpt_fd)
     max_train_seq = max(int(args.seq_len), int(args.replay_seq_len) if args.replay_windows else 0)
     can_defer_trellis = bool(
         args.mode == "train"
@@ -2441,6 +2947,12 @@ def main(argv: list[str] | None = None) -> int:
                 logger.info("KL PARITY GATE PASSED (%s): %.6f vs %.6f (|delta|=%.6f)", ctx_label, kl, args.step0_expected_kl, delta)
         if args.max_eval_kl is not None and kl > float(args.max_eval_kl):
             raise RuntimeError(f"MAX KL GATE FAILED ({ctx_label}): measured={kl:.6f} > max={args.max_eval_kl:.6f}")
+
+    kv_quant_meta = {
+        "mode": str(args.kv_quant_mode),
+        "sign_seed": int(args.kv_quant_sign_seed),
+        "tag": (kv_quant_cfg.tag() if kv_quant_cfg is not None else "none"),
+    }
 
     # ---- Mode: evaluate ----------------------------------------------------------------
     if args.mode == "evaluate":
@@ -2491,6 +3003,9 @@ def main(argv: list[str] | None = None) -> int:
                 q_chunk=args.q_chunk,
             )
         if topo.is_writer:
+            out_res["teacher_sculptor"] = teacher_sculptor_report
+            out_res["fit_dir_sha256sums"] = fit_dir_sha256sums
+            out_res["kv_quant"] = kv_quant_meta
             (args.output_dir / "eval_metrics.json").write_text(json.dumps(out_res, indent=2) + "\n")
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -2508,11 +3023,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         if dist.is_initialized():
             dist.barrier()
+
+        def _check_s0_bytes() -> int:
+            if topo.is_writer or not dist.is_initialized():
+                return _verify_step0_byte_identity(args.fit_dir, s0_dir, args.fit_tag)
+            return 0
+
+        n_ok = _run_coordinated(topo, "verify_step0_byte_identity", _check_s0_bytes)
         if topo.is_writer:
-            n_ok = _verify_step0_byte_identity(args.fit_dir, s0_dir, args.fit_tag)
             logger.info("STEP-0 BYTE-IDENTITY PASSED: %d/%d expert files SHA256-identical!", n_ok, n_ok)
-        if dist.is_initialized():
-            dist.barrier()
 
     if resume_dir is None and args.eval_windows:
         step0_metrics["held-v1"] = evaluate_packed_source(
@@ -2559,10 +3078,16 @@ def main(argv: list[str] | None = None) -> int:
                 q_chunk=args.q_chunk,
             )
         if topo.is_writer:
+            step0_metrics["teacher_sculptor"] = teacher_sculptor_report
+            step0_metrics["fit_dir_sha256sums"] = fit_dir_sha256sums
+            step0_metrics["kv_quant"] = kv_quant_meta
             (args.output_dir / "step0_metrics.json").write_text(json.dumps(step0_metrics, indent=2) + "\n")
 
     if args.mode == "verify-step0":
         if topo.is_writer:
+            step0_metrics["teacher_sculptor"] = teacher_sculptor_report
+            step0_metrics["fit_dir_sha256sums"] = fit_dir_sha256sums
+            step0_metrics["kv_quant"] = kv_quant_meta
             (args.output_dir / "step0_metrics.json").write_text(json.dumps(step0_metrics, indent=2) + "\n")
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -2623,6 +3148,18 @@ def main(argv: list[str] | None = None) -> int:
         if not st_path.exists():
             raise FileNotFoundError(f"missing resume state {st_path}")
         saved = torch.load(st_path, map_location="cpu", weights_only=False)
+        saved_stage_ts = saved.get("teacher_sculptor", {"enabled": False})
+        if saved_stage_ts != teacher_sculptor_contract:
+            raise RuntimeError(
+                f"Stage {topo.stage_id} resume state teacher_sculptor mismatch: "
+                f"saved={saved_stage_ts!r} vs current={teacher_sculptor_contract!r}"
+            )
+        saved_stage_fit_sums = saved.get("fit_dir_sha256sums")
+        if (saved_stage_fit_sums is not None or fit_dir_sha256sums is not None) and saved_stage_fit_sums != fit_dir_sha256sums:
+            raise RuntimeError(
+                f"Stage {topo.stage_id} resume state predecessor fit_dir mismatch: "
+                f"saved={saved_stage_fit_sums!r} vs current={fit_dir_sha256sums!r}"
+            )
         start_step = int(saved["step"])
         train_stream.cursor = int(saved["sample_cursor"])
         if replay_stream is not None:
@@ -3152,6 +3689,8 @@ def main(argv: list[str] | None = None) -> int:
                 codes_frozen=codes_frozen,
                 dense_output_name=args.dense_output_name,
                 step0_metrics=step0_metrics,
+                teacher_sculptor=teacher_sculptor_contract,
+                fit_dir_sha256sums=fit_dir_sha256sums,
                 save_offload_state=args.save_offload_state,
                 keep_last_resume=args.keep_last_resume,
                 rclone_remote=args.rclone_remote,
@@ -3367,6 +3906,9 @@ def main(argv: list[str] | None = None) -> int:
             "tokens_supervised": int(tokens_supervised),
             "max_doc_len": int(max_doc_len),
             "selected_mode": selected_mode,
+            "teacher_sculptor": teacher_sculptor_report,
+            "fit_dir_sha256sums": fit_dir_sha256sums,
+            "kv_quant": kv_quant_meta,
             "step0_metrics": step0_metrics,
             "raw_metrics": raw_metrics,
             "ema_metrics": ema_metrics,

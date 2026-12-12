@@ -41,8 +41,9 @@ def _gen_topo(rng: random.Random, n: int, variant: str) -> str:
         i = rng.randrange(n - 1)
         j = rng.randrange(i + 1, n)
         edges.add((perm[i], perm[j]))
-    if variant == "cycle_injected" and n >= 3:
-        edges.add((perm[-1], perm[0]))
+    if variant == "cycle_injected":
+        cycle = rng.sample(perm, rng.randint(2, n))
+        edges.update(zip(cycle, cycle[1:] + cycle[:1], strict=True))
     el = list(edges)
     rng.shuffle(el)
     return "\n".join([f"{n} {len(el)}"] + [f"{u} {v}" for u, v in el]) + "\n"
@@ -285,20 +286,23 @@ if __name__ == "__main__": main()
 
 def _gen_bf(rng: random.Random, n: int, variant: str) -> str:
     n = max(3, min(180, n))
-    # Potential-shifted DAG + extra edges guarantees no negative cycle unless injected.
+    # Reserve vertices 0 and 1 for a negative cycle outside the source component.
+    src = 2 if variant == "unreachable_neg_cycle" else 0
     pot = [rng.randint(-50, 50) for _ in range(n)]
     edges = []
-    for i in range(n - 1):
+    for i in range(src, n - 1):
         w = max(1, rng.randint(1, 30)) + pot[i + 1] - pot[i]
         edges.append((i, i + 1, w))
     for _ in range(n * 2):
-        u, v = rng.randrange(n), rng.randrange(n)
+        u, v = rng.randrange(src, n), rng.randrange(src, n)
         if u != v:
             w = rng.randint(1, 50) + pot[v] - pot[u]
             edges.append((u, v, w))
-    if variant == "neg_cycle" and n >= 3:
+    if variant == "neg_cycle":
         edges.extend([(0, 1, 1), (1, 2, -5), (2, 0, 1)])
-    return "\n".join([f"{n} {len(edges)} 0"] + [f"{u} {v} {w}" for u, v, w in edges]) + "\n"
+    elif variant == "unreachable_neg_cycle":
+        edges.extend([(0, 1, -2), (1, 0, 1)])
+    return "\n".join([f"{n} {len(edges)} {src}"] + [f"{u} {v} {w}" for u, v, w in edges]) + "\n"
 
 
 def _oracle_bf(stdin_text: str) -> str:
@@ -368,7 +372,7 @@ def _gen_fw(rng: random.Random, n: int, variant: str) -> str:
 def _oracle_fw(stdin_text: str) -> str:
     toks = [int(x) for x in stdin_text.split()]
     n, m = toks[0], toks[1]
-    inf = 10**15
+    inf = float("inf")
     d = [[0 if i == j else inf for j in range(n)] for i in range(n)]
     p = 2
     for _ in range(m):
@@ -406,7 +410,7 @@ import sys
 def main() -> None:
     toks = [int(x) for x in sys.stdin.read().split()]
     n, m = toks[0], toks[1]
-    inf = 10**15
+    inf = float("inf")
     d = [[0 if i == j else inf for j in range(n)] for i in range(n)]
     p = 2
     for _ in range(m):
@@ -450,7 +454,10 @@ def _gen_bridges(rng: random.Random, n: int, variant: str) -> str:
             edges.append((i, i + 1))
         if n - half >= 3:
             edges.append((n - 1, half))
-        edges.append((half - 1, half))  # Guaranteed bridge!
+        # A loop still consumes an edge ID before the connecting bridge.
+        u = rng.randrange(n)
+        edges.insert(rng.randrange(len(edges) + 1), (u, u))
+        edges.append((half - 1, half))
     else:
         for i in range(n - 1):
             if rng.random() < 0.85:
@@ -667,7 +674,7 @@ def _verify_two_sat(stdin_text: str, cand_out: str, oracle_out: str) -> tuple[bo
     if not out:
         return False, 0.0, "empty output"
     if oracle_out.strip() == "UNSAT":
-        return (True, 1.0, "ok") if out[0] == "UNSAT" else (False, 0.0, "expected UNSAT")
+        return (True, 1.0, "ok") if out == ["UNSAT"] else (False, 0.0, "expected UNSAT")
     if out[0] != "SAT" or len(out) != 1 + n:
         return False, 0.0, f"expected SAT + {n} bits"
     vals = [0] + [1 if x == "1" else 0 if x == "0" else -1 for x in out[1:]]
@@ -1089,6 +1096,8 @@ def _gen_euler(rng: random.Random, n: int, variant: str) -> str:
         walk.append(rng.randrange(n))
     if variant == "circuit":
         walk[-1] = walk[0]
+    elif variant == "path" and walk[-1] == walk[0]:
+        walk[-1] = (walk[0] + rng.randrange(1, n)) % n
     edges = [(walk[i], walk[i + 1]) for i in range(len(walk) - 1)]
     if variant == "impossible":
         # Break degree balance drastically
@@ -1148,7 +1157,7 @@ def _verify_euler(stdin_text: str, cand_out: str, oracle_out: str) -> tuple[bool
     if not out:
         return False, 0.0, "empty output"
     if oracle_out.strip() == "IMPOSSIBLE":
-        return (True, 1.0, "ok") if out[0] == "IMPOSSIBLE" else (False, 0.0, "expected IMPOSSIBLE")
+        return (True, 1.0, "ok") if out == ["IMPOSSIBLE"] else (False, 0.0, "expected IMPOSSIBLE")
     if out[0] != "OK" or len(out) != m + 2:
         return False, 0.0, f"expected OK + {m + 1} vertices"
     path = [int(x) for x in out[1:]]
@@ -2354,7 +2363,7 @@ CORE_GRAPHS_DS_CATALOG: dict[str, AlgoProblem] = {
         problem_id="bellman_ford_neg", category="graphs",
         title="Bellman-Ford Shortest Paths with Negative Edges & Cycle Detection",
         statement="Read `N M src` + M directed edges `u v w` (negative w allowed). Print `NEG_CYCLE` if a reachable negative cycle exists, else `OK <fnv1a_dist_u64> <reachable_count>` (2^64-1 for unreachable).",
-        edge_sizes=(4, 16, 48), bench_size=140, variants=("no_neg_cycle", "neg_cycle"),
+        edge_sizes=(4, 16, 48), bench_size=140, variants=("no_neg_cycle", "neg_cycle", "unreachable_neg_cycle"),
         generate=_gen_bf, oracle=_oracle_bf, references={"python": _BF_PY},
     ),
     "floyd_warshall_apsp": AlgoProblem(

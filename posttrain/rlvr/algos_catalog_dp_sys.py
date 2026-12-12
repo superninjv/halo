@@ -126,16 +126,25 @@ def _oracle_lcs(stdin_text: str) -> str:
     return f"{len(res)} {s}\n"
 
 
+def _parse_answer_ints(tokens: list[str]) -> list[int] | None:
+    # Python's int() also accepts source-code separators and non-ASCII digits.
+    if any(not token.isascii() or "_" in token for token in tokens):
+        return None
+    try:
+        return [int(token) for token in tokens]
+    except ValueError:
+        return None
+
+
 def _verify_lcs(stdin_text: str, cand_out: str, oracle_out: str) -> tuple[bool, float, str]:
     a, b = stdin_text.splitlines()[0].strip(), stdin_text.splitlines()[1].strip()
     opt_len = int(oracle_out.split()[0])
     parts = cand_out.split()
-    if len(parts) < 2:
-        return False, 0.0, "expected '<len> <subseq>'"
-    got_len = int(parts[0])
+    if len(parts) != 2 or _parse_answer_ints(parts[:1]) != [opt_len]:
+        return False, 0.0, f"expected '{opt_len} <subseq>'"
     sub = "" if parts[1] == "-" else parts[1]
-    if got_len != opt_len or len(sub) != opt_len:
-        return False, 0.0, f"length mismatch got={got_len}/{len(sub)} opt={opt_len}"
+    if len(sub) != opt_len:
+        return False, 0.0, f"length mismatch got={len(sub)} opt={opt_len}"
     for s in (a, b):
         it = iter(s)
         if not all(ch in it for ch in sub):
@@ -379,9 +388,10 @@ def _verify_lis(stdin_text: str, cand_out: str, oracle_out: str) -> tuple[bool, 
     out = cand_out.split()
     if len(out) != 1 + opt_l:
         return False, 0.0, f"expected length {opt_l} + {opt_l} indices"
-    if int(out[0]) != opt_l:
-        return False, 0.0, f"reported length {out[0]} != {opt_l}"
-    idxs = [int(x) for x in out[1:]]
+    values = _parse_answer_ints(out)
+    if values is None or values[0] != opt_l:
+        return False, 0.0, f"expected length {opt_l} and integer indices"
+    idxs = values[1:]
     for k, idx in enumerate(idxs):
         if not (0 <= idx < n):
             return False, 0.0, f"index {idx} out of bounds"
@@ -738,8 +748,10 @@ def _verify_tsp(stdin_text: str, cand_out: str, oracle_out: str) -> tuple[bool, 
     out = cand_out.split()
     if len(out) != 1 + n:
         return False, 0.0, f"expected cost + {n} vertices"
-    cost = int(out[0])
-    tour = [int(x) for x in out[1:]]
+    values = _parse_answer_ints(out)
+    if values is None:
+        return False, 0.0, "expected integer cost and vertices"
+    cost, *tour = values
     if cost != opt_cost or set(tour) != set(range(n)) or tour[0] != 0:
         return False, 0.0, f"invalid tour or cost {cost} != {opt_cost}"
     actual = sum(w[tour[i]][tour[(i + 1) % n]] for i in range(n))
@@ -1152,11 +1164,12 @@ if __name__ == "__main__": main()
 def _gen_gauss(rng: random.Random, n: int, variant: str) -> str:
     n = max(2, min(40, n))
     a = [[rng.randint(0, 1000) for _ in range(n)] for _ in range(n)]
-    if variant == "inconsistent":
+    if variant in ("inconsistent", "singular_consistent"):
         a[-1] = list(a[0])
         x = [rng.randint(0, 100) for _ in range(n)]
         b = [sum(a[i][j] * x[j] for j in range(n)) % _MOD7 for i in range(n)]
-        b[-1] = (b[0] + 1) % _MOD7
+        if variant == "inconsistent":
+            b[-1] = (b[0] + 1) % _MOD7
     else:
         for i in range(n):
             a[i][i] = (a[i][i] + 5000) % _MOD7
@@ -1203,10 +1216,12 @@ def _verify_gauss(stdin_text: str, cand_out: str, oracle_out: str) -> tuple[bool
     if not out:
         return False, 0.0, "empty output"
     if oracle_out.strip() == "NO_SOLUTION":
-        return (True, 1.0, "ok") if out[0] == "NO_SOLUTION" else (False, 0.0, "expected NO_SOLUTION")
+        return (True, 1.0, "ok") if out == ["NO_SOLUTION"] else (False, 0.0, "expected NO_SOLUTION")
     if out[0] != "OK" or len(out) != 1 + n:
         return False, 0.0, f"expected OK + {n} values"
-    x = [int(v) % _MOD7 for v in out[1:]]
+    x = _parse_answer_ints(out[1:])
+    if x is None:
+        return False, 0.0, "expected integer solution values"
     for i in range(n):
         row = toks[1 + i * (n + 1) : 1 + (i + 1) * (n + 1)]
         lhs = sum(row[j] * x[j] for j in range(n)) % _MOD7
@@ -2010,20 +2025,36 @@ def _nfa_fullmatch(pattern: str, text: str) -> bool:
 
 
 def _gen_regex_nfa(rng: random.Random, n: int, variant: str) -> str:
+    # Pair a match with a near miss, then shuffle so neither label has a fixed position.
     cases: list[tuple[str, str]] = []
     if variant == "redos_bomb":
-        # Backtracking regex engines hang exponentially on these; Thompson NFA takes <1ms!
         k = max(18, min(60, n))
-        cases.append(("(a+)+b", "a" * k))
-        cases.append(("(a|aa)+b", "a" * k + "c"))
-        cases.append(("(a*)*b", "a" * k + "b"))
-        cases.append(("((a|b)+)*c", "ab" * (k // 2)))
+        run = "a" * k
+        mixed = "ab" * (k // 2)
+        pairs = [
+            ("(a+)+b", run + "b", run),
+            ("(a|aa)+b", run + "b", run + "c"),
+            ("(a*)*b", run + "b", run),
+            ("((a|b)+)*c", mixed + "c", mixed),
+        ]
     else:
-        pats = ["(ab|cd)+e?", "a.*b(c|d)+", "(a?b+c)*", "a(b|c)*d.e", "(ab)+|(ba)+"]
-        for _ in range(max(4, min(25, n))):
-            pat = rng.choice(pats)
-            txt = "".join(rng.choice("abcde") for _ in range(rng.randint(2, 16)))
-            cases.append((pat, txt))
+        pairs = [
+            ("(ab|cd)+e?", "abcde", "abce"),
+            ("a.*b(c|d)+", "aebcd", "aebce"),
+            ("(a?b+c)*", "abbcbc", "abbcb"),
+            ("a(b|c)*d.e", "abcdae", "abcde"),
+            ("(ab)+|(ba)+", "baba", "baab"),
+        ]
+        count = max(4, min(25, n))
+        # Keep a random text for roughly every pair to exercise other lengths and paths.
+        for _ in range(count - 2 * (count // 3)):
+            cases.append((rng.choice(pairs)[0], "".join(rng.choices("abcde", k=rng.randint(2, 16)))))
+        pairs = rng.choices(pairs, k=count // 3)
+    for pattern, match, miss in pairs:
+        alphabet = str.maketrans("abcde", "".join(rng.sample("abcde", 5)))
+        for text in (match, miss):
+            cases.append((pattern.translate(alphabet), text.translate(alphabet)))
+    rng.shuffle(cases)
     return "\n".join([str(len(cases))] + [f"{p} {t}" for p, t in cases]) + "\n"
 
 
@@ -2413,7 +2444,7 @@ CORE_DP_SYS_CATALOG: dict[str, AlgoProblem] = {
         problem_id="gauss_elim_mod", category="math_geometry",
         title="Modular Linear System Solver Ax = b mod 10^9+7 (Property-Verified)",
         statement="Read N + N rows of N+1 integers `[A_i | b_i]`. Print `NO_SOLUTION` if inconsistent, else `OK` followed by N integers x_0..x_{N-1} satisfying Ax == b (mod 10^9+7).",
-        edge_sizes=(3, 10, 20), bench_size=36, variants=("nonsingular", "inconsistent"),
+        edge_sizes=(3, 10, 20), bench_size=36, variants=("nonsingular", "inconsistent", "singular_consistent"),
         generate=_gen_gauss, oracle=_oracle_gauss, verify=_verify_gauss, references={"python": _GAUSS_PY},
     ),
     "convex_hull_2d": AlgoProblem(
@@ -2475,14 +2506,14 @@ CORE_DP_SYS_CATALOG: dict[str, AlgoProblem] = {
     "gc_mark_sweep": AlgoProblem(
         problem_id="gc_mark_sweep", category="systems",
         title="Tracing Mark-and-Sweep Garbage Collector Simulator (Cyclic Heaps)",
-        statement="Read M heap ops (`ALLOC id sz`, `LINK u v`, `UNLINK u v`, `ROOT_ADD id`, `ROOT_DEL id`, `GC`). On each GC, sweep unreachable objects (including unreachable cycles) and hash `(live_cnt, live_bytes, swept_cnt)`. Print `<fnv1a_hash> <total_reclaimed> <final_live_bytes>`.",
+        statement="Read M heap ops (`ALLOC id sz`, `LINK u v`, `UNLINK u v`, `ROOT_ADD id`, `ROOT_DEL id`, `GC`). Links are directed sets; ignore operations on swept IDs. On each GC, sweep objects unreachable from roots and hash `(live_cnt, live_bytes, swept_cnt)` in order. Print `<fnv1a_hash> <total_swept_object_count> <final_live_bytes>`.",
         edge_sizes=(8, 32, 128), bench_size=1500, variants=("cyclic_churn",),
         generate=_gen_gc, oracle=_oracle_gc, references={"python": _GC_PY},
     ),
     "btree_kv_sim": AlgoProblem(
         problem_id="btree_kv_sim", category="systems",
         title="Ordered B-Tree / Sorted-Range Key-Value Engine Simulator",
-        statement="Read Q ops: `SET k v`, `DEL k`, `RANGE_SUM l r` (inclusive key sum), `LB k` (smallest key >= k, or -1). Print `<fnv1a_of_queries> <sum_of_queries> <final_key_count>`.",
+        statement="Read Q ops: `SET k v`, `DEL k`, `RANGE_SUM l r` (sum of values for keys l <= k <= r), `LB k` (smallest key >= k, or -1). Print `<fnv1a_of_queries> <sum_of_queries> <final_key_count>`.",
         edge_sizes=(8, 32, 128), bench_size=1500, variants=("mixed_kv",),
         generate=_gen_btree, oracle=_oracle_btree, references={"python": _BTREE_PY},
     ),

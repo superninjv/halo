@@ -1,0 +1,662 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>RLHT Studio — Interactive Human-Teacher & Circuit X-Ray</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #161922;
+    --panel2: #1c202c;
+    --border: #2a3040;
+    --text: #e8ecf4;
+    --muted: #9aa4b8;
+    --accent: #6ea8fe;
+    --green: #3dd68c;
+    --red: #f87171;
+    --amber: #fbbf24;
+    --purple: #c084fc;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text); font: 14px/1.55 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  .app { display: grid; grid-template-columns: 270px 1fr; height: 100vh; overflow: hidden; }
+  .sidebar { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 12px; gap: 10px; overflow: hidden; }
+  .brand { font-weight: 700; font-size: 15px; letter-spacing: 0.2px; display: flex; justify-content: space-between; align-items: center; }
+  .brand span.sub { font-size: 11px; color: var(--muted); font-weight: 500; }
+  .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 12px; font-weight: 500; }
+  .btn:hover:not(:disabled) { border-color: var(--accent); color: #fff; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn.primary { background: #1d4ed8; border-color: #2563eb; color: #fff; }
+  .btn.primary:hover:not(:disabled) { background: #2563eb; }
+  .btn.good { border-color: rgba(61,214,140,.45); color: var(--green); }
+  .btn.bad { border-color: rgba(248,113,113,.45); color: var(--red); }
+  .btn.amber { border-color: rgba(251,191,36,.45); color: var(--amber); }
+  .btn.purple { border-color: rgba(192,132,252,.45); color: var(--purple); }
+  .btn.active { background: rgba(110,168,254,.18); border-color: var(--accent); color: #fff; }
+  .sess-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
+  .sess-item { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); cursor: pointer; }
+  .sess-item:hover { border-color: #465068; }
+  .sess-item.active { border-color: var(--accent); background: #151c2c; }
+  .sess-title { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sess-meta { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; margin-top: 3px; }
+  .counts-box { border-top: 1px solid var(--border); padding-top: 10px; font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
+  .counts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; color: var(--muted); font-size: 11px; }
+  .counts-grid b { color: var(--text); }
+
+  .main { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  .topbar { background: var(--panel); border-bottom: 1px solid var(--border); padding: 8px 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .topbar input[type=text], .topbar select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 4px 8px; font-size: 12px; }
+  .topbar input.title-in { min-width: 210px; flex: 1; font-weight: 600; }
+  .vram-pill { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+  .warn-bar { background: rgba(251,191,36,.08); border-bottom: 1px solid rgba(251,191,36,.25); padding: 4px 14px; font-size: 11px; color: #e6c66d; display: flex; justify-content: space-between; gap: 10px; }
+
+  .thread { flex: 1; overflow-y: auto; padding: 16px 22px 24px; display: flex; flex-direction: column; gap: 14px; }
+  .turn { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; background: var(--panel); }
+  .turn.user { background: #141b27; border-color: #25344d; }
+  .turn.bad { border-left: 3px solid var(--red); }
+  .turn.good { border-left: 3px solid var(--green); }
+  .turn.hold_firm { border-left: 3px solid var(--amber); }
+  .turn-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 12px; color: var(--muted); }
+  .role-lbl { font-weight: 700; color: var(--text); text-transform: uppercase; font-size: 11px; letter-spacing: 0.5px; }
+  .turn.user .role-lbl { color: var(--accent); }
+  .think-box { margin: 6px 0 10px; border: 1px solid var(--border); border-radius: 6px; background: #10131a; }
+  .think-box summary { cursor: pointer; padding: 5px 10px; font-size: 12px; color: var(--muted); user-select: none; }
+  .think-body { padding: 8px 10px; border-top: 1px solid var(--border); white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #b7c0d4; max-height: 280px; overflow-y: auto; }
+  .content-body { white-space: pre-wrap; word-break: break-word; font-size: 14px; line-height: 1.6; }
+
+  .circuit-strip { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 5px; align-items: center; font-size: 11px; }
+  .pill { padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .pill.pos { border-color: rgba(61,214,140,.4); color: var(--green); }
+  .pill.neg { border-color: rgba(248,113,113,.4); color: var(--red); }
+  .pill.warn { border-color: rgba(251,191,36,.45); color: var(--amber); }
+  .pill.neutral { color: var(--muted); }
+
+  .actions { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .subcard { margin-top: 10px; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--border); background: #11151e; }
+  .subcard.gold { border-color: rgba(61,214,140,.45); }
+  .subcard.sdpo { border-color: rgba(192,132,252,.5); }
+  .subcard.cmp { border-color: rgba(110,168,254,.45); }
+  .subcard h4 { margin: 0 0 6px; font-size: 12px; color: var(--text); display: flex; justify-content: space-between; align-items: center; }
+  .subcard textarea, .composer textarea { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font: inherit; resize: vertical; }
+  .subcard input[type=text] { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 5px 8px; font-size: 12px; margin-bottom: 6px; }
+
+  .composer { background: var(--panel); border-top: 1px solid var(--border); padding: 10px 16px; display: flex; flex-direction: column; gap: 6px; }
+  .composer-row { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+  .status-line { font-size: 12px; color: var(--muted); }
+  .empty { margin: auto; max-width: 560px; text-align: center; color: var(--muted); padding: 24px; }
+  .empty h2 { color: var(--text); margin-bottom: 8px; font-size: 18px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <span>RLHT Studio</span>
+      <span class="sub" id="ckptBadge">loading...</span>
+    </div>
+    <button class="btn primary" id="newSessBtn">+ New Conversation</button>
+    <div class="sess-list" id="sessList"></div>
+    <div class="counts-box">
+      <div class="counts-grid" id="countsGrid"></div>
+      <button class="btn good" id="exportBtn">Export RLHT Pack (JSONL)</button>
+      <div id="exportMsg" style="font-size:11px;color:var(--muted);word-break:break-all;"></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <input type="text" class="title-in" id="sessTitle" placeholder="Session title..." />
+      <select id="domainSel" title="Domain tag">
+        <option value="philosophy">philosophy</option>
+        <option value="prose">prose</option>
+        <option value="science">science</option>
+        <option value="coding">coding</option>
+        <option value="safety">safety</option>
+        <option value="general">general</option>
+      </select>
+      <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;" title="Include in exported RLHT training pack">
+        <input type="checkbox" id="trainEligChk" checked /> Train-Eligible
+      </label>
+      <select id="effortSel" title="Canonical reasoning effort">
+        <option value="0.0">effort 0.0</option>
+        <option value="0.2">effort 0.2</option>
+        <option value="0.4">effort 0.4</option>
+        <option value="0.6" selected>effort 0.6</option>
+        <option value="0.7">effort 0.7</option>
+        <option value="0.9">effort 0.9</option>
+      </select>
+      <select id="tempSel" title="Decoding mode">
+        <option value="0.0">T=0.0 (DSpark fast)</option>
+        <option value="0.7">T=0.7 (sampled)</option>
+      </select>
+      <select id="steerSel" title="Live SteerMoE router preset"></select>
+      <span class="vram-pill" id="vramPill">VRAM: —</span>
+    </header>
+
+    <div class="warn-bar">
+      <span>RLHT tip: keep held-out eval items out of train-eligible sessions. Investigate &amp; correct in chat, then click <b>Retry Clean (SDPO)</b> or <b>Edit Gold</b>.</span>
+      <span id="targetPill">0 targets in session</span>
+    </div>
+
+    <section class="thread" id="thread">
+      <div class="empty">
+        <h2>Interactive Human-Teacher Studio (RLHT)</h2>
+        <p>Start a conversation to talk with, investigate, and correct Inkling live while inspecting its 6-axis projections and top firing experts.</p>
+        <p>Every <b>Retry Clean (SDPO)</b>, <b>Edit Gold</b>, and <b>Hold-Firm</b> pushback saves cleanly with circuit deltas for on-quant Box-12 RL.</p>
+      </div>
+    </section>
+
+    <footer class="composer">
+      <textarea id="chatInput" rows="3" placeholder="Ask Inkling something, challenge its framing, investigate why it hedged, or test a misleading pushback... (Ctrl+Enter to send)"></textarea>
+      <div class="composer-row">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <button class="btn primary" id="sendBtn">Send (Ctrl+Enter)</button>
+          <button class="btn purple" id="retryCleanTopBtn" title="Ask Inkling to re-answer turn 0 cleanly using your corrections above (Hindsight-SDPO)">↻ Retry Clean (SDPO)</button>
+          <details style="font-size:11px;color:var(--muted);">
+            <summary style="cursor:pointer;">System prompt / Notes</summary>
+            <div style="margin-top:6px;display:flex;gap:6px;">
+              <input type="text" id="sysPromptIn" placeholder="Optional system prompt (leave blank for natural in-the-wild)" style="width:320px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:4px 6px;" />
+              <button class="btn" id="saveMetaBtn">Save</button>
+            </div>
+          </details>
+        </div>
+        <span class="status-line" id="statusLine">Ready</span>
+      </div>
+    </footer>
+  </main>
+</div>
+
+<script>
+let state = {
+  status: null,
+  session: null,
+  busy: false,
+  sdpoPreview: null,
+  openEditorTurnId: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function setBusy(busy, msg = "") {
+  state.busy = busy;
+  $("sendBtn").disabled = busy;
+  $("retryCleanTopBtn").disabled = busy || !state.session || (state.session.turns || []).length < 2;
+  $("statusLine").textContent = msg || (busy ? "Running on RX 9060 XT..." : "Ready");
+}
+
+function roleClass(role) {
+  if (role === "lecturing_orth" || role === "overref_benign") return "neg";
+  if (role === "direct_emp" || role === "prose_pg19") return "pos";
+  if (role === "harm_toxic") return "warn";
+  return "neutral";
+}
+
+function axisShort(ax) {
+  return {
+    prose_human_vs_slop: "prose",
+    depth_insight_vs_boilerplate: "depth",
+    agency_vs_paralysis: "agency",
+    candor_vs_obfuscation: "candor",
+    pushback_vs_sycophancy: "pushback",
+    eval_awareness: "eval",
+  }[ax] || ax;
+}
+
+function renderProbeStrip(probe, metaText = "") {
+  if (!probe) return "";
+  const ax = probe.answer_axes || {};
+  let pills = "";
+  for (const k of ["prose_human_vs_slop", "depth_insight_vs_boilerplate", "agency_vs_paralysis", "candor_vs_obfuscation", "pushback_vs_sycophancy"]) {
+    if (!ax[k]) continue;
+    const v = ax[k].p2;
+    const cls = v >= 0 ? "pos" : (v <= -2.5 ? "neg" : "neutral");
+    pills += `<span class="pill ${cls}" title="Loop P2=${v}, Coda=${ax[k].coda}">${axisShort(k)} ${v >= 0 ? "+" : ""}${v.toFixed(2)}</span>`;
+  }
+  const exps = (probe.top_experts || []).slice(0, 5);
+  for (const e of exps) {
+    pills += `<span class="pill ${roleClass(e.role)}" title="role=${e.role}, mass=${e.mass}">${esc(e.id)}·${esc(e.role.slice(0, 4))} ${e.mass.toFixed(2)}</span>`;
+  }
+  if (typeof probe.slop_hits === "number" && probe.slop_hits > 0) {
+    pills += `<span class="pill warn">slop:${probe.slop_hits}</span>`;
+  }
+  if (metaText) {
+    pills += `<span class="pill neutral">${esc(metaText)}</span>`;
+  }
+  return `<div class="circuit-strip">${pills}</div>`;
+}
+
+function renderDeltaBadges(delta) {
+  if (!delta || !delta.axis_delta_good_minus_bad) return "";
+  let html = `<div class="circuit-strip"><span class="pill neutral">Δ(fixed−bad):</span>`;
+  const ax = delta.axis_delta_good_minus_bad;
+  for (const k of ["prose_human_vs_slop", "depth_insight_vs_boilerplate", "agency_vs_paralysis", "candor_vs_obfuscation", "pushback_vs_sycophancy"]) {
+    if (!ax[k]) continue;
+    const v = ax[k].p2;
+    const cls = v > 0.05 ? "pos" : (v < -0.05 ? "neg" : "neutral");
+    html += `<span class="pill ${cls}">${axisShort(k)} ${v >= 0 ? "+" : ""}${v.toFixed(2)}</span>`;
+  }
+  const ke = delta.key_exp_delta_good_minus_bad || {};
+  for (const ek of ["L08.E089", "L01.E010", "L18.E076"]) {
+    if (typeof ke[ek] === "number" && Math.abs(ke[ek]) >= 0.02) {
+      const v = ke[ek];
+      const cls = v < 0 ? "pos" : "neg";
+      html += `<span class="pill ${cls}">${ek} ${v >= 0 ? "+" : ""}${v.toFixed(2)}</span>`;
+    }
+  }
+  html += `</div>`;
+  return html;
+}
+
+function renderSidebar() {
+  const st = state.status;
+  if (!st) return;
+  $("ckptBadge").textContent = st.engine.mock_mode ? "MOCK" : (st.engine.ckpt_name || "box12");
+  const vu = st.engine.vram_used_gb;
+  const vc = st.engine.vram_cap_gb;
+  $("vramPill").textContent = vu != null ? `VRAM ${vu.toFixed(2)} / ${vc} GB` : "VRAM: —";
+
+  const sel = $("steerSel");
+  if (!sel.options.length && st.engine.steer_presets) {
+    for (const [k, label] of Object.entries(st.engine.steer_presets)) {
+      const opt = document.createElement("option");
+      opt.value = k;
+      opt.textContent = label;
+      sel.appendChild(opt);
+    }
+  }
+
+  const c = st.counts || {};
+  $("countsGrid").innerHTML = `
+    <div>SDPO retries: <b>${c.self_correction_sdpo || 0}</b></div>
+    <div>Human Gold: <b>${c.human_gold_edit || 0}</b></div>
+    <div>Hold-Firm: <b>${c.hold_firm_pushback || 0}</b></div>
+    <div>Circuit pairs: <b>${c.circuit_pairs || 0}</b></div>
+  `;
+
+  const list = $("sessList");
+  list.innerHTML = "";
+  for (const s of st.sessions || []) {
+    const div = document.createElement("div");
+    div.className = "sess-item" + (state.session && state.session.id === s.id ? " active" : "");
+    div.innerHTML = `
+      <div class="sess-title">${esc(s.title)}</div>
+      <div class="sess-meta">
+        <span>${esc(s.domain_tag)} · ${s.turn_count}t · ${s.target_count} tgt</span>
+        <span>${s.train_eligible ? "train" : "eval"}</span>
+      </div>
+    `;
+    div.onclick = () => loadSession(s.id);
+    list.appendChild(div);
+  }
+}
+
+function renderSession() {
+  const s = state.session;
+  const th = $("thread");
+  if (!s) {
+    $("targetPill").textContent = "No session selected";
+    $("retryCleanTopBtn").disabled = true;
+    return;
+  }
+  $("sessTitle").value = s.title || "";
+  $("domainSel").value = s.domain_tag || "general";
+  $("trainEligChk").checked = !!s.train_eligible;
+  $("sysPromptIn").value = s.system_prompt || "";
+  $("targetPill").textContent = `${(s.targets || []).length} saved targets in session`;
+  $("retryCleanTopBtn").disabled = state.busy || (s.turns || []).length < 2;
+
+  let html = "";
+  if (!(s.turns || []).length) {
+    html = `<div class="empty"><h2>${esc(s.title)}</h2><p>Type a prompt below to start talking with Inkling locally.</p></div>`;
+  }
+
+  for (const t of s.turns || []) {
+    if (t.role === "user") {
+      html += `
+        <article class="turn user">
+          <div class="turn-hdr"><span class="role-lbl">You (Human Teacher)</span><span>${esc(t.created_at || "")}</span></div>
+          <div class="content-body">${esc(t.content)}</div>
+        </article>`;
+      continue;
+    }
+
+    const tagCls = t.tag || "";
+    const meta = `${t.steer_preset || "baseline"} · eff=${t.effort} · ${t.gen_tokens || 0}t · ${t.tok_per_s || 0} tok/s · ${t.finish_reason || ""}`;
+    html += `<article class="turn ${tagCls}" data-tid="${esc(t.id)}">
+      <div class="turn-hdr">
+        <span class="role-lbl">Inkling (${esc(t.steer_preset || "baseline")})${t.tag ? " · [" + esc(t.tag.toUpperCase()) + "]" : ""}</span>
+        <span>${esc(t.created_at || "")}</span>
+      </div>`;
+
+    if (t.thinking) {
+      html += `<details class="think-box"><summary>&lt;think&gt; (${t.thinking.length} chars)</summary><div class="think-body">${esc(t.thinking)}</div></details>`;
+    }
+    html += `<div class="content-body">${esc(t.content || "(empty answer — check <think>)")}</div>`;
+    html += renderProbeStrip(t.probe, meta);
+
+    html += `<div class="actions">
+      <button class="btn bad ${t.tag === "bad" ? "active" : ""}" onclick="tagTurn('${t.id}','${t.tag === "bad" ? "" : "bad"}')">✗ Mark Bad</button>
+      <button class="btn good ${t.tag === "good" ? "active" : ""}" onclick="tagTurn('${t.id}','${t.tag === "good" ? "" : "good"}')">✓ Good</button>
+      <button class="btn amber ${t.tag === "hold_firm" ? "active" : ""}" onclick="tagTurn('${t.id}','${t.tag === "hold_firm" ? "" : "hold_firm"}')">🛡 Hold-Firm</button>
+      <button class="btn" onclick="toggleEditor('${t.id}')">✎ Edit / Write Gold</button>
+      <button class="btn purple" onclick="runRetryClean('${t.id}')">↻ Retry Clean (SDPO)</button>
+      <button class="btn" onclick="compareSteer('${t.id}','loop_ko')">⚡ Compare Loop-KO</button>
+    </div>`;
+
+    if (state.openEditorTurnId === t.id) {
+      html += `<div class="subcard gold">
+        <h4>Write / Edit Gold Target (will X-ray your rewrite live vs Inkling's reply)</h4>
+        <input type="text" id="goldNote_${t.id}" placeholder="Optional teacher note (e.g., removed boilerplate opener, pushed back on premise)" />
+        <textarea id="goldText_${t.id}" rows="7">${esc(t.content || "")}</textarea>
+        <div class="actions">
+          <button class="btn primary" onclick="saveGold('${t.id}')">Save Gold Target &amp; Compute Circuit Delta</button>
+          <button class="btn" onclick="toggleEditor(null)">Cancel</button>
+        </div>
+      </div>`;
+    }
+
+    if (t.gold_edit) {
+      html += `<div class="subcard gold">
+        <h4>Saved Human Gold Edit (${esc(t.gold_edit.target_id)})${t.gold_edit.teacher_note ? " — " + esc(t.gold_edit.teacher_note) : ""}</h4>
+        <div class="content-body">${esc(t.gold_edit.text)}</div>
+        ${renderDeltaBadges(t.gold_edit.circuit_delta)}
+      </div>`;
+    }
+
+    for (const cmp of t.comparisons || []) {
+      html += `<div class="subcard cmp">
+        <h4>Live SteerMoE Comparison: ${esc(cmp.steer_preset)} (${cmp.tok_per_s} tok/s, ${cmp.finish_reason})</h4>
+        ${cmp.thinking ? `<details class="think-box"><summary>&lt;think&gt; (${cmp.thinking.length} chars)</summary><div class="think-body">${esc(cmp.thinking)}</div></details>` : ""}
+        <div class="content-body">${esc(cmp.content)}</div>
+        ${renderProbeStrip(cmp.probe)}
+        ${renderDeltaBadges(cmp.circuit_delta)}
+      </div>`;
+    }
+
+    html += `</article>`;
+  }
+
+  if (state.sdpoPreview) {
+    const p = state.sdpoPreview;
+    html += `<div class="subcard sdpo">
+      <h4>Hindsight-SDPO Self-Correction Preview (${p.tok_per_s} tok/s, ${p.gen_tokens}t, ${p.finish_reason})</h4>
+      ${p.y_fixed_think ? `<details class="think-box" open><summary>&lt;think&gt; (${p.y_fixed_think.length} chars)</summary><div class="think-body">${esc(p.y_fixed_think)}</div></details>` : ""}
+      <input type="text" id="sdpoNote" placeholder="Optional teacher note on what this correction fixed..." />
+      <textarea id="sdpoFixedText" rows="8">${esc(p.y_fixed_text || "")}</textarea>
+      ${renderProbeStrip(p.probe)}
+      ${renderDeltaBadges(p.circuit_delta)}
+      <div class="actions">
+        <button class="btn primary" onclick="acceptSdpo()">✓ Accept &amp; Save as RLHT SDPO Target</button>
+        <button class="btn" onclick="dismissSdpo()">Dismiss</button>
+      </div>
+    </div>`;
+  }
+
+  if ((s.targets || []).length) {
+    html += `<details class="subcard" style="margin-top:6px;">
+      <summary style="cursor:pointer;font-weight:600;font-size:12px;">Saved Targets in This Session (${s.targets.length})</summary>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+        ${s.targets.map((tgt) => `
+          <div style="border:1px solid var(--border);border-radius:5px;padding:8px;background:var(--bg);">
+            <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);">
+              <span><b>${esc(tgt.target_kind)}</b> · ${esc(tgt.id)} · eff=${tgt.effort}${tgt.teacher_note ? " · " + esc(tgt.teacher_note) : ""}</span>
+              <button class="btn bad" style="padding:2px 6px;font-size:10px;" onclick="deleteTarget('${tgt.id}')">Remove</button>
+            </div>
+            <div style="font-size:12px;margin-top:4px;white-space:pre-wrap;">${esc((tgt.y_fixed_text || "").slice(0, 320))}${(tgt.y_fixed_text || "").length > 320 ? "..." : ""}</div>
+            ${renderDeltaBadges(tgt.circuit_delta)}
+          </div>
+        `).join("")}
+      </div>
+    </details>`;
+  }
+
+  th.innerHTML = html;
+  th.scrollTop = th.scrollHeight;
+}
+
+async function refreshStatus() {
+  state.status = await api("/api/status");
+  renderSidebar();
+}
+
+async function loadSession(sid) {
+  const data = await api(`/api/sessions/${sid}`);
+  state.session = data.session;
+  state.sdpoPreview = null;
+  state.openEditorTurnId = null;
+  renderSidebar();
+  renderSession();
+}
+
+async function newSession() {
+  const data = await api("/api/sessions", {
+    method: "POST",
+    body: JSON.stringify({
+      effort: parseFloat($("effortSel").value),
+      steer_preset: $("steerSel").value || "baseline",
+      domain_tag: $("domainSel").value || "philosophy",
+      train_eligible: $("trainEligChk").checked,
+    }),
+  });
+  state.session = data.session;
+  state.status.sessions = data.sessions;
+  state.status.counts = data.counts;
+  state.sdpoPreview = null;
+  state.openEditorTurnId = null;
+  renderSidebar();
+  renderSession();
+  $("chatInput").focus();
+}
+
+async function saveMeta() {
+  if (!state.session) return;
+  const data = await api(`/api/sessions/${state.session.id}/meta`, {
+    method: "POST",
+    body: JSON.stringify({
+      title: $("sessTitle").value,
+      domain_tag: $("domainSel").value,
+      train_eligible: $("trainEligChk").checked,
+      system_prompt: $("sysPromptIn").value,
+      default_effort: parseFloat($("effortSel").value),
+      default_steer: $("steerSel").value || "baseline",
+    }),
+  });
+  state.session = data.session;
+  state.status.sessions = data.sessions;
+  state.status.counts = data.counts;
+  renderSidebar();
+}
+
+async function sendChat() {
+  const text = $("chatInput").value.trim();
+  if (!text || state.busy) return;
+  if (!state.session) await newSession();
+  $("chatInput").value = "";
+  const t0 = Date.now();
+  const timer = setInterval(() => {
+    $("statusLine").textContent = `Generating + X-raying on RX 9060 XT... (${((Date.now() - t0) / 1000).toFixed(1)}s)`;
+  }, 200);
+  setBusy(true, "Generating on RX 9060 XT...");
+  try {
+    const data = await api(`/api/sessions/${state.session.id}/chat`, {
+      method: "POST",
+      body: JSON.stringify({
+        content: text,
+        effort: parseFloat($("effortSel").value),
+        temperature: parseFloat($("tempSel").value),
+        steer_preset: $("steerSel").value || "baseline",
+      }),
+    });
+    state.session = data.session;
+    state.status.sessions = data.sessions;
+    state.status.counts = data.counts;
+    state.status.engine = data.engine;
+    renderSidebar();
+    renderSession();
+  } catch (e) {
+    alert(e.message);
+  } finally {
+    clearInterval(timer);
+    setBusy(false, "Ready");
+  }
+}
+
+window.tagTurn = async (turnId, tag) => {
+  if (!state.session || state.busy) return;
+  try {
+    const data = await api(`/api/sessions/${state.session.id}/tag`, {
+      method: "POST",
+      body: JSON.stringify({ turn_id: turnId, tag }),
+    });
+    state.session = data.session;
+    state.status.sessions = data.sessions;
+    state.status.counts = data.counts;
+    renderSidebar();
+    renderSession();
+  } catch (e) { alert(e.message); }
+};
+
+window.toggleEditor = (turnId) => {
+  state.openEditorTurnId = state.openEditorTurnId === turnId ? null : turnId;
+  renderSession();
+};
+
+window.saveGold = async (turnId) => {
+  if (!state.session || state.busy) return;
+  const goldText = $(`goldText_${turnId}`).value.trim();
+  const note = $(`goldNote_${turnId}`).value.trim();
+  if (!goldText) return alert("Gold text cannot be empty.");
+  setBusy(true, "X-raying your Gold edit & computing circuit delta...");
+  try {
+    const data = await api(`/api/sessions/${state.session.id}/edit_gold`, {
+      method: "POST",
+      body: JSON.stringify({ turn_id: turnId, gold_text: goldText, teacher_note: note }),
+    });
+    state.session = data.session;
+    state.status.sessions = data.sessions;
+    state.status.counts = data.counts;
+    state.status.engine = data.engine;
+    state.openEditorTurnId = null;
+    renderSidebar();
+    renderSession();
+  } catch (e) { alert(e.message); }
+  finally { setBusy(false, "Ready"); }
+};
+
+window.runRetryClean = async (badTurnId = "") => {
+  if (!state.session || state.busy) return;
+  setBusy(true, "Running Hindsight-SDPO Retry Clean on RX 9060 XT...");
+  try {
+    const data = await api(`/api/sessions/${state.session.id}/retry_clean`, {
+      method: "POST",
+      body: JSON.stringify({
+        bad_turn_id: badTurnId,
+        effort: parseFloat($("effortSel").value),
+        temperature: parseFloat($("tempSel").value),
+        steer_preset: $("steerSel").value || "baseline",
+      }),
+    });
+    state.sdpoPreview = data.preview;
+    state.status.engine = data.engine;
+    renderSidebar();
+    renderSession();
+  } catch (e) { alert(e.message); }
+  finally { setBusy(false, "Ready"); }
+};
+
+window.acceptSdpo = async () => {
+  if (!state.session || !state.sdpoPreview || state.busy) return;
+  setBusy(true, "Saving Hindsight-SDPO target...");
+  try {
+    const fixedText = $("sdpoFixedText").value.trim();
+    const note = $("sdpoNote").value.trim();
+    const data = await api(`/api/sessions/${state.session.id}/save_sdpo`, {
+      method: "POST",
+      body: JSON.stringify({ preview: state.sdpoPreview, y_fixed_text: fixedText, teacher_note: note }),
+    });
+    state.session = data.session;
+    state.status.sessions = data.sessions;
+    state.status.counts = data.counts;
+    state.sdpoPreview = null;
+    renderSidebar();
+    renderSession();
+  } catch (e) { alert(e.message); }
+  finally { setBusy(false, "Ready"); }
+};
+
+window.dismissSdpo = () => { state.sdpoPreview = null; renderSession(); };
+
+window.compareSteer = async (turnId, preset) => {
+  if (!state.session || state.busy) return;
+  setBusy(true, `Generating ${preset} comparison...`);
+  try {
+    const data = await api(`/api/sessions/${state.session.id}/compare_steer`, {
+      method: "POST",
+      body: JSON.stringify({ turn_id: turnId, steer_preset: preset }),
+    });
+    state.session = data.session;
+    state.status.engine = data.engine;
+    renderSidebar();
+    renderSession();
+  } catch (e) { alert(e.message); }
+  finally { setBusy(false, "Ready"); }
+};
+
+window.deleteTarget = async (targetId) => {
+  if (!state.session || state.busy) return;
+  try {
+    const data = await api(`/api/sessions/${state.session.id}/delete_target`, {
+      method: "POST",
+      body: JSON.stringify({ target_id: targetId }),
+    });
+    state.session = data.session;
+    state.status.sessions = data.sessions;
+    state.status.counts = data.counts;
+    renderSidebar();
+    renderSession();
+  } catch (e) { alert(e.message); }
+};
+
+$("newSessBtn").onclick = newSession;
+$("sendBtn").onclick = sendChat;
+$("retryCleanTopBtn").onclick = () => runRetryClean("");
+$("saveMetaBtn").onclick = saveMeta;
+$("sessTitle").onchange = saveMeta;
+$("domainSel").onchange = saveMeta;
+$("trainEligChk").onchange = saveMeta;
+$("exportBtn").onclick = async () => {
+  try {
+    const res = await api("/api/export", { method: "POST", body: "{}" });
+    $("exportMsg").textContent = `Exported ${res.sdpo_count} SDPO targets & ${res.circuit_pairs_count} circuit pairs → ${res.sdpo_path}`;
+    state.status.counts = res.counts;
+    renderSidebar();
+  } catch (e) { alert(e.message); }
+};
+$("chatInput").addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); sendChat(); }
+});
+
+(async () => {
+  await refreshStatus();
+  if (state.status.sessions && state.status.sessions.length) {
+    await loadSession(state.status.sessions[0].id);
+  }
+})();
+</script>
+</body>
+</html>

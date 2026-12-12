@@ -629,8 +629,10 @@ def _gen_dinic(rng: random.Random, n: int, variant: str) -> str:
             v = rng.randrange(n)
             if u != v:
                 edges.append((u, v, rng.randint(0, 100_000_000)))
-    lines = [f"{n} {len(edges)} {s} {t}"]
-    lines.extend(f"{u} {v} {c}" for u, v, c in edges)
+    # Preserve the network but require solvers to read the supplied source and sink.
+    labels = rng.sample(range(n), n)
+    lines = [f"{n} {len(edges)} {labels[s]} {labels[t]}"]
+    lines.extend(f"{labels[u]} {labels[v]} {c}" for u, v, c in edges)
     return "\n".join(lines) + "\n"
 
 
@@ -1083,10 +1085,12 @@ def _gen_lazy_segtree(rng: random.Random, n: int, variant: str) -> str:
     init = [rng.randrange(_MOD) for _ in range(n)]
     lines = [f"{n} {q}", " ".join(map(str, init))]
     for i in range(q):
-        is_q = (i % 2 == 1)
         if variant == "full_range_stress":
-            l, r = 0, n - 1
+            # Compose two pending tags, then check both a strict subrange and the total.
+            is_q = i % 4 >= 2 or i == q - 1
+            l, r = 0, (n - 1) // 2 if i % 4 == 2 else n - 1
         else:
+            is_q = i == q - 1 or rng.choice((True, False))
             a, b = rng.randrange(n), rng.randrange(n)
             l, r = (a, b) if a <= b else (b, a)
         if is_q:

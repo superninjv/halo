@@ -102,6 +102,41 @@ class PublicCodingProblem:
         )
 
 
+def _select_tests(cases: Sequence[CodingTestCase], limit: int) -> tuple[CodingTestCase, ...]:
+    """Spread a limited budget across distinct cases, not just the sample-heavy prefix."""
+    if limit <= 0:
+        return ()
+    if len(cases) <= limit:
+        return tuple(cases)
+    distinct = {}
+    for case in cases:
+        key = (
+            (case.stdin_text, case.expected_stdout)
+            if case.fn_args is None
+            else json.dumps((case.fn_args, case.fn_expected), sort_keys=True)
+        )
+        distinct.setdefault(key, case)
+    tests = tuple(distinct.values())
+    if len(tests) <= limit:
+        return tests
+    if limit == 1:
+        return tests[-1:]
+    return tuple(tests[i * (len(tests) - 1) // (limit - 1)] for i in range(limit))
+
+
+def _matches_return(actual: Any, expected: Any) -> bool:
+    """Compare JSON values without treating booleans as 0/1 or unwrapping lists."""
+    if isinstance(expected, list):
+        return isinstance(actual, list) and len(actual) == len(expected) and all(
+            _matches_return(a, b) for a, b in zip(actual, expected, strict=True)
+        )
+    if isinstance(expected, dict):
+        return isinstance(actual, dict) and actual.keys() == expected.keys() and all(
+            _matches_return(actual[k], v) for k, v in expected.items()
+        )
+    return isinstance(actual, bool) == isinstance(expected, bool) and actual == expected
+
+
 def normalize_icpc_output(text: str) -> str:
     """Standard ICPC/Codeforces output normalization: CRLF -> LF, strip trailing line spaces & blank tail."""
     lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
@@ -135,13 +170,15 @@ def parse_taco_verified_row(row: dict[str, Any], *, max_tests: int = 24) -> Publ
         io_obj = json.loads(raw_io) if isinstance(raw_io, str) else raw_io
     except (ValueError, TypeError):
         return None
-    inputs = io_obj.get("inputs") or []
-    outputs = io_obj.get("outputs") or []
-    if not inputs or len(inputs) != len(outputs):
+    if not isinstance(io_obj, dict) or max_tests <= 0:
+        return None
+    inputs = io_obj.get("inputs")
+    outputs = io_obj.get("outputs")
+    if not isinstance(inputs, list) or not isinstance(outputs, list) or not inputs or len(inputs) != len(outputs):
         return None
     fn_name = io_obj.get("fn_name")
     cases: list[CodingTestCase] = []
-    for inp, out in zip(inputs[:max_tests], outputs[:max_tests], strict=True):
+    for inp, out in zip(inputs, outputs, strict=True):
         if fn_name:
             if not isinstance(inp, list):
                 inp = [inp]
@@ -150,8 +187,6 @@ def parse_taco_verified_row(row: dict[str, Any], *, max_tests: int = 24) -> Publ
             in_s = "\n".join(str(x) for x in inp) if isinstance(inp, list) else str(inp)
             out_s = "\n".join(str(x) for x in out) if isinstance(out, list) else str(out)
             cases.append(CodingTestCase(stdin_text=in_s, expected_stdout=out_s))
-    if not cases:
-        return None
     sols = row.get("solutions") or []
     ref_sol = str(sols[0]) if sols and isinstance(sols[0], str) else None
     raw_tags = row.get("tags") or ""
@@ -170,7 +205,7 @@ def parse_taco_verified_row(row: dict[str, Any], *, max_tests: int = 24) -> Publ
         license="MIT",
         title=str(row.get("name") or pid),
         statement=question,
-        tests=tuple(cases),
+        tests=_select_tests(cases, max_tests),
         input_mode="fn_name" if fn_name else "stdio",
         fn_name=str(fn_name) if fn_name else None,
         starter_code=str(row.get("starter_code") or ""),
@@ -184,7 +219,7 @@ def parse_taco_verified_row(row: dict[str, Any], *, max_tests: int = 24) -> Publ
 
 def parse_codeforces_row(row: dict[str, Any], *, max_tests: int = 24) -> PublicCodingProblem | None:
     """Parse one row from ``open-r1/codeforces`` ``verifiable`` split (CC-BY-4.0)."""
-    if not row.get("executable", True):
+    if max_tests <= 0 or not row.get("executable", True):
         return None
     if str(row.get("input_mode") or "stdio") != "stdio":
         return None
@@ -206,7 +241,7 @@ def parse_codeforces_row(row: dict[str, Any], *, max_tests: int = 24) -> PublicC
     if not raw_tests:
         raw_tests = list(row.get("examples") or [])
     cases: list[CodingTestCase] = []
-    for t in raw_tests[:max_tests]:
+    for t in raw_tests:
         if not isinstance(t, dict):
             continue
         inp = t.get("input")
@@ -226,7 +261,7 @@ def parse_codeforces_row(row: dict[str, Any], *, max_tests: int = 24) -> PublicC
         license="CC-BY-4.0",
         title=str(row.get("title") or row.get("id") or "codeforces"),
         statement=full_stmt,
-        tests=tuple(cases),
+        tests=_select_tests(cases, max_tests),
         input_mode="stdio",
         difficulty=f"CF-{rating_int}" if rating_int is not None else "",
         rating=rating_int,
@@ -313,7 +348,7 @@ class PublicCompetitiveCodingEnv:
         readability_weight: float = 0.10,
         max_tests_per_grade: int = 24,
     ) -> None:
-        self.runner = runner or SandboxRunner(core=0, allow_fallback=True)
+        self.runner = runner or SandboxRunner()
         self.build_timeout_s = build_timeout_s
         self.readability_weight = max(0.0, min(0.20, readability_weight))
         self.max_tests_per_grade = max(1, max_tests_per_grade)
@@ -362,19 +397,17 @@ class PublicCompetitiveCodingEnv:
         (wd / "_chk_in.txt").write_text(inp_text, encoding="utf-8")
         (wd / "_chk_exp.txt").write_text(expected_out, encoding="utf-8")
         (wd / "_chk_sub.txt").write_text(cand_out, encoding="utf-8")
+        # Import the callable without also executing the checker's command-line entry point.
+        (wd / "_checker.py").write_text(checker_src, encoding="utf-8")
         wrapper = (
-            checker_src
-            + "\n\n"
-            + "if __name__ == '__main__':\n"
-            + "    import sys\n"
-            + "    res = main('_chk_in.txt', '_chk_exp.txt', '_chk_sub.txt')\n"
-            + "    if isinstance(res, bool):\n"
-            + "        sys.exit(0 if res else 1)\n"
-            + "    if isinstance(res, (int, float)):\n"
-            + "        sys.exit(0 if res else 1)\n"
-            + "    if isinstance(res, tuple) and res:\n"
-            + "        sys.exit(0 if res[0] else 1)\n"
-            + "    sys.exit(0)\n"
+            "from _checker import main\n"
+            "res = main('_chk_in.txt', '_chk_exp.txt', '_chk_sub.txt')\n"
+            "if isinstance(res, tuple):\n"
+            "    res = res[0] if res else False\n"
+            "if isinstance(res, (bool, int, float)):\n"
+            "    print('AC' if res == 1 else 'WA')\n"
+            "elif res is not None:\n"
+            "    print(res if isinstance(res, str) else 'WA')\n"
         )
         (wd / "_checker_driver.py").write_text(wrapper, encoding="utf-8")
         py_spec = resolve_best_compiler("python")
@@ -391,22 +424,24 @@ class PublicCompetitiveCodingEnv:
         out_txt = (chk_res.stdout + chk_res.stderr).decode("utf-8", errors="replace").strip()
         if chk_res.returncode != 0:
             return False, f"custom_checker_rejected (rc={chk_res.returncode}): {out_txt[:160]}"
-        if out_txt.lower() in ("0", "false", "wa", "wrong answer"):
+        # Some checkers print rather than return their verdict. Silence is not acceptance.
+        verdict = chk_res.stdout.decode("utf-8", errors="replace").strip().lower()
+        if chk_res.output_limit_exceeded or verdict not in ("1", "1.0", "true", "ok", "ac", "accepted"):
             return False, f"custom_checker_rejected: {out_txt[:160]}"
         return True, "ok"
 
     def grade(self, problem: PublicCodingProblem, source_code: str, *, language: str = "python") -> GradeOutcome:
         lang = language.lower().strip()
         spec = resolve_best_compiler(lang)
-        tests = problem.tests[: self.max_tests_per_grade]
+        tests = _select_tests(problem.tests, self.max_tests_per_grade)
         task_id = f"public_coding:{problem.problem_id}:{lang}"
+        if not tests:
+            return GradeOutcome(task_id=task_id, passed=False, reward=0.0, diagnostics="empty test suite")
 
         with tempfile.TemporaryDirectory(prefix=f"rlvr_pubcode_{lang}_") as tmp:
             wd = pathlib.Path(tmp)
             (wd / spec.source_name).write_text(source_code, encoding="utf-8")
-            env_map = {k: str(wd / v) for k, v in spec.env_overrides}
-            for p in env_map.values():
-                pathlib.Path(p).mkdir(parents=True, exist_ok=True)
+            env_map = dict(spec.env_overrides)
 
             build_s = 0.0
             build_warnings = 0
@@ -461,6 +496,9 @@ class PublicCompetitiveCodingEnv:
                     total_wall += res.wall_s
                     total_cpu += res.cpu_s
                     peak_rss_kb = max(peak_rss_kb, res.max_rss_kb)
+                    if res.output_limit_exceeded:
+                        first_failure = first_failure or f"case {idx} output_limit_exceeded"
+                        continue
                     if res.timed_out or res.returncode != 0:
                         err = res.stderr.decode("utf-8", errors="replace")[:200]
                         first_failure = first_failure or f"case {idx} runtime_err rc={res.returncode}: {err}"
@@ -470,8 +508,7 @@ class PublicCompetitiveCodingEnv:
                     except ValueError:
                         first_failure = first_failure or f"case {idx} non-JSON return"
                         continue
-                    exp_val = tc.fn_expected[0] if (isinstance(tc.fn_expected, list) and len(tc.fn_expected) == 1 and not isinstance(actual_val, list)) else tc.fn_expected
-                    if actual_val == exp_val or actual_val == tc.fn_expected:
+                    if _matches_return(actual_val, tc.fn_expected):
                         passed_cnt += 1
                     else:
                         first_failure = first_failure or f"case {idx}: got {actual_val!r} != {tc.fn_expected!r}"
@@ -497,6 +534,9 @@ class PublicCompetitiveCodingEnv:
                     if res.returncode != 0:
                         err = res.stderr.decode("utf-8", errors="replace")[:200]
                         first_failure = first_failure or f"case {idx} RE rc={res.returncode}: {err}"
+                        break
+                    if res.output_limit_exceeded:
+                        first_failure = f"case {idx} output_limit_exceeded"
                         break
                     raw_out = res.stdout.decode("utf-8", errors="replace")
                     if problem.custom_checker_py:

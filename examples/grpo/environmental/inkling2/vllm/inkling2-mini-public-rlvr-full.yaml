@@ -1,0 +1,78 @@
+# Environmental GRPO — thinkingmachines/Inkling-2-Mini full-parameter (non-LoRA) RLVR on the 10-domain
+# public synHalo1 suite (`synhalo_public_rlvr`: 310 train / 75 disjoint eval tasks across multi-language
+# algorithms, 5-lang interface benchmarks, exec tool use, RSIE kernels, Redstone DRC & sim rewrite,
+# headless Factorio, Hunch C11 ranker, subagent delegation, and Lean 4 ontology verification).
+#
+# Standard Halo environmental-GRPO launch (auto-registers `synhalo_*` via scripts/training/grpo/environmental.py):
+#   CUDA_VISIBLE_DEVICES=0,1 torchrun --nproc_per_node=2 scripts/training/grpo/environmental.py \
+#     examples/grpo/environmental/inkling2/vllm/inkling2-mini-public-rlvr-full.yaml
+#
+# Native 1-GPU Box-12 Trellis + TurboQuant KV (`glob8_k4_v3_pk8`) RLVR + Hindsight-SDPO launch
+# (9.45 GB packed weights, co-located sglang-trellis actor + StandaloneInklingStage learner, router-unlocked):
+#   PYTHONPATH=.:posttrain:posttrain/trellis:scripts:<sglang-trellis> python -B scripts/run_box12_halo_rlvr.py \
+#     --base <inkling2-mini> --checkpoint <box12-ckpt> --dense <box12-ckpt>/dense.fit-attn-b5c-out-b5c-healed.safetensors \
+#     --signs <tq-signs> --fit-tag arm-refsc-42a2e749d0f12f65756e32b5e3520434 --base-sha <sha256-of-SHA256SUMS> \
+#     --manifests posttrain/data/halo_box12_public_v1 --out <run-dir> --seed 20261213 \
+#     --streams 8 --effort 0.6 --max-new 2048 --workers 2 --train-router --beta 0.0
+
+# --- Model ---
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"
+
+# --- Parallelism ---
+expert_parallel_size: 2
+moe_balancing: none
+
+# --- Full-parameter RL (no LoRA) ---
+use_peft: false
+
+# --- Environment (registered natively via posttrain.rlvr.halo_adapter) ---
+environment_type: synhalo_public_rlvr
+max_turns: 1
+
+# --- Rollout server ---
+rollout_connection_timeout: 600.0
+request_timeout: 300.0
+rollout_actor_budget: 16
+max_concurrent_rollouts: 16
+rollout_temperature: 0.8
+rollout_top_p: 0.95
+rollout_max_tokens: 2048
+enable_prefetch: false
+
+# --- Dataset (disjoint public manifest built by scripts/run_box12_halo_rlvr.py --manifests-only) ---
+dataset:
+  - posttrain/data/halo_box12_public_v1/train.jsonl
+prompt_field: prompt
+context_fields: [id, domain, split, problem_id, seed, prompt, meta]
+max_prompt_length: null
+
+# --- GRPO / DAPO ---
+num_generations: 8
+beta: 0.0
+loss_type: dapo
+scale_rewards: batch
+
+# --- Training ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+use_chunked_grpo_logprobs: true
+packed_microbatch_tokens: 8192
+max_train_row_tokens: 4096
+loss_forward_importance_weights: true
+num_train_epochs: 1.0
+learning_rate: 1.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 3
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Output ---
+output_dir: checkpoints/env-grpo-inkling2-mini-public-rlvr-full
+save_steps: 50
+save_total_limit: 3
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true

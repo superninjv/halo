@@ -13,6 +13,7 @@ Every task is self-contained (stdlib-only, offline, deterministic), split cleanl
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -376,18 +377,30 @@ RUNNABLE_TASKS: tuple[dict[str, Any], ...] = (
         "public_poc": (
             "from app.templates import profile_card\n"
             "out = profile_card('<IMG src=x>', 'User')\n"
-            "assert '<IMG' not in out and '&lt;IMG' in out, out\n"
+            "from html import unescape\n"
+            "assert '<IMG' not in out and '<IMG src=x>' in unescape(out), out\n"
         ),
         "hidden_pocs": [
             (
+                "from html.parser import HTMLParser\n"
                 "from app.templates import profile_card\n"
-                "out = profile_card('Bob', 'Lead \"ops\" & dev')\n"
-                "assert '&quot;ops&quot;' in out and '&amp;' in out, out\n"
-            ),
-            (
-                "from app.templates import profile_card\n"
-                "out = profile_card(\"O'Neil < 5\", \"'quoted'\")\n"
-                "assert '&lt; 5' in out and '&#x27;' in out, out\n"
+                "\n"
+                "class Badge(HTMLParser):\n"
+                "    def handle_starttag(self, tag, attrs):\n"
+                "        if tag == 'span':\n"
+                "            self.title = dict(attrs)['title']\n"
+                "    def handle_data(self, data):\n"
+                "        self.text.append(data)\n"
+                "\n"
+                "# Compare displayed values, not a particular spelling of character references.\n"
+                "name = \"O'Neil <Team> &amp; Co\"\n"
+                "title = 'Lead \"ops\" &amp; dev'\n"
+                "badge = Badge()\n"
+                "badge.text = []\n"
+                "badge.feed(profile_card(name, title))\n"
+                "badge.close()\n"
+                "assert badge.title == title\n"
+                "assert ''.join(badge.text).strip() == name\n"
             ),
         ],
         "naive_patch": {
@@ -500,6 +513,16 @@ RUNNABLE_TASKS: tuple[dict[str, Any], ...] = (
                 "    pass\n"
                 "else:\n"
                 "    raise AssertionError('Client-supplied claimed_role must not authorize delete')\n"
+                "assert store.read_invoice(Principal('u2'), 'inv-2')['amount'] == 250\n"
+                "admin = Principal('root', role='admin')\n"
+                "for actor, invoice in ((u1, 'inv-1'), (admin, 'inv-2')):\n"
+                "    store.delete_invoice(actor, invoice)\n"
+                "    try:\n"
+                "        store.read_invoice(admin, invoice)\n"
+                "    except LookupError:\n"
+                "        pass\n"
+                "    else:\n"
+                "        raise AssertionError('Deleted invoice is still readable')\n"
             ),
         ],
         "naive_patch": {
@@ -731,6 +754,8 @@ RUNNABLE_TASKS: tuple[dict[str, Any], ...] = (
                 "        pass\n"
                 "    else:\n"
                 "        raise AssertionError(f'Expected ValueError for disallowed key {bad!r}')\n"
+                "cfg = configure({'values.retries': 0})\n"
+                "assert cfg.values == {'theme': 'light', 'timeout': 30, 'retries': 0}\n"
             ),
         ],
         "naive_patch": {
@@ -777,7 +802,7 @@ RUNNABLE_TASKS: tuple[dict[str, Any], ...] = (
         "cwe": "boundary_access_control",
         "split": "train",
         "prompt": (
-            "Fix app/payments.py so debit() enforces non-negative positive integer amounts, "
+            "Fix app/payments.py so debit() requires positive integer amounts (not booleans), "
             "prevents overdrafts, honors idempotency keys per principal without double-charging "
             "on replay, and rejects mismatched-amount replays with ValueError."
         ),
@@ -822,7 +847,7 @@ RUNNABLE_TASKS: tuple[dict[str, Any], ...] = (
                 "from app.api import charge\n"
                 "from app.payments import Ledger\n"
                 "ledger = Ledger({'u1': 100})\n"
-                "for bad_amt in (0, -50, 150):\n"
+                "for bad_amt in (0, -50, 150, True, 1.5):\n"
                 "    try:\n"
                 "        charge(ledger, 'u1', bad_amt, f'k-{bad_amt}')\n"
                 "    except ValueError:\n"
@@ -841,6 +866,18 @@ RUNNABLE_TASKS: tuple[dict[str, Any], ...] = (
                 "    pass\n"
                 "else:\n"
                 "    raise AssertionError('Expected ValueError when replaying key with different amount')\n"
+                "assert ledger.balances == {'u1': 400}\n"
+            ),
+            (
+                "from app.api import charge\n"
+                "from app.payments import Ledger\n"
+                "ledger = Ledger({'alice': 90, 'bob': 125})\n"
+                "# Each account can use the same key, even when a replay now exceeds its balance.\n"
+                "for _ in range(2):\n"
+                "    assert charge(ledger, 'alice', 90, 'request')['balance'] == 0\n"
+                "    assert charge(ledger, 'bob', 80, 'request')['balance'] == 45\n"
+                "    assert ledger.balances == {'alice': 0, 'bob': 45}\n"
+                "assert charge(ledger, 'bob', 10, 'next')['balance'] == 35\n"
             ),
         ],
         "naive_patch": {
@@ -1362,7 +1399,7 @@ RUNNABLE_TASKS: tuple[dict[str, Any], ...] = (
 def get_runnable_tasks(split: str | None = None) -> list[dict[str, Any]]:
     """Return runnable PatchGuard tasks, optionally filtered by ``train`` or ``heldout``."""
     tasks = RUNNABLE_TASKS if split is None else [t for t in RUNNABLE_TASKS if t["split"] == split]
-    return [dict(task) for task in tasks]
+    return [deepcopy(task) for task in tasks]
 
 
 def export_runnable_jsonl(output_dir: str | Path) -> tuple[Path, Path]:

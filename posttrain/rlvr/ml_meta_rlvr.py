@@ -26,6 +26,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import math
+import operator
 import random
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -384,8 +385,13 @@ class TeachStudentEnv:
             return GradeOutcome(task_id="teach_student", passed=False, reward=0.0, diagnostics="empty or mismatched pairs/labels")
         if not (1e-5 <= sub.lr <= 1.0) or not (0.0 <= sub.weight_decay <= 1.0):
             return GradeOutcome(task_id="teach_student", passed=False, reward=0.0, diagnostics="invalid lr/weight_decay")
-        # Anti-leak check: candidate teacher may NEVER place held-out eval pairs into the student's training data!
-        for a, b in sub.train_pairs:
+        # Check exactly the integer pairs we train on. Casting unchecked floats to long can
+        # truncate them into held-out pairs; tensor scalars also hash by identity, not value.
+        try:
+            pairs = [(operator.index(a), operator.index(b)) for a, b in sub.train_pairs]
+        except (TypeError, ValueError):
+            return GradeOutcome(task_id="teach_student", passed=False, reward=0.0, diagnostics="expected integer pairs")
+        for a, b in pairs:
             if not (0 <= a < self.modulus and 0 <= b < self.modulus):
                 return GradeOutcome(task_id="teach_student", passed=False, reward=0.0, diagnostics="pair out of range")
             if (a, b) in self.heldout_pairs:
@@ -404,7 +410,7 @@ class TeachStudentEnv:
         with torch.no_grad():
             init_bce = float(F.binary_cross_entropy_with_logits(student(self.test_x), test_y_bits).item())
 
-        tx = torch.tensor(sub.train_pairs, dtype=torch.long)
+        tx = torch.tensor(pairs, dtype=torch.long)
         ty_bits = student.encode_labels(torch.tensor(sub.train_labels, dtype=torch.long).clamp(0, self.modulus - 1))
         opt = torch.optim.AdamW(student.parameters(), lr=sub.lr, weight_decay=sub.weight_decay)
         bs = max(1, min(sub.batch_size, len(tx)))

@@ -163,7 +163,13 @@ class ChessBoard:
         return f"{'/'.join(rows)} {self.turn} {cast} {ep_s} {self.halfmove} {self.fullmove}"
 
     def repetition_key(self) -> tuple[str, str, str, int]:
-        return ("".join(self.squares), self.turn, self.castling, self.ep)
+        # An en passant target changes the position only if a legal capture exists.
+        ep = self.ep
+        if ep != -1:
+            target = sq_to_uci(ep)
+            if not any(m[2:4] == target and self.squares[uci_to_sq(m[:2])].upper() == "P" for m in self.legal_moves()):
+                ep = -1
+        return ("".join(self.squares), self.turn, self.castling, ep)
 
     def is_attacked_by(self, sq: int, by_white: bool) -> bool:
         b = self.squares
@@ -847,7 +853,7 @@ class ChessEngineRSIEEnv:
     ) -> None:
         self.move_timeout_s = move_timeout_s
         self.max_game_plies = max_game_plies
-        self.runner = runner or SandboxRunner(core=0, allow_fallback=True)
+        self.runner = runner or SandboxRunner()
 
     def make_task(self, language: str = "python", *, seed: int = 20261127) -> TaskSpec:
         lang = language.lower().strip()
@@ -890,7 +896,8 @@ class ChessEngineRSIEEnv:
                 bd = ChessBoard.from_fen(fen)
                 rep_counts: dict[tuple[str, str, str, int], int] = {bd.repetition_key(): 1}
                 result_white: float | None = None
-                for _ply in range(self.max_game_plies):
+                # Check the final position for mate or draw before adjudicating on material.
+                for ply in range(self.max_game_plies + 1):
                     legal = bd.legal_moves()
                     if not legal:
                         if bd.in_check():
@@ -901,12 +908,13 @@ class ChessEngineRSIEEnv:
                     if bd.halfmove >= 100 or bd.is_insufficient_material():
                         result_white = 0.5
                         break
+                    if ply == self.max_game_plies:
+                        break
                     is_cand_turn = (bd.turn == "w") == cand_white
                     if is_cand_turn:
-                        ans, msg = bot.query(f"fen {bd.to_fen()} movetime {ms_budget}", timeout_s=self.move_timeout_s)
-                        if ans is None:
+                        mv, msg = bot.query(f"fen {bd.to_fen()} movetime {ms_budget}", timeout_s=self.move_timeout_s)
+                        if mv is None:
                             return None, f"{opp_label}_err: {msg}"
-                        mv = ans.split()[0].lower()
                         if mv not in legal:
                             return None, f"illegal_move {mv!r} in {bd.to_fen()}"
                     else:
@@ -944,10 +952,9 @@ class ChessEngineRSIEEnv:
             for tc in CANONICAL_CHESS_TACTICS:
                 bd = ChessBoard.from_fen(tc.fen)
                 legal = bd.legal_moves()
-                ans, msg = bot.query(f"fen {tc.fen} movetime {ms_budget}", timeout_s=self.move_timeout_s)
-                if ans is None:
+                mv, msg = bot.query(f"fen {tc.fen} movetime {ms_budget}", timeout_s=self.move_timeout_s)
+                if mv is None:
                     return GradeOutcome(task_id=task.task_id, passed=False, reward=0.0, diagnostics=f"tactic:{tc.name}: {msg}")
-                mv = ans.split()[0].lower()
                 if mv not in legal:
                     return GradeOutcome(task_id=task.task_id, passed=False, reward=0.0, diagnostics=f"illegal_move:{tc.name}:{mv!r}")
                 if tc.avoid_opponent_mate_in_1:

@@ -26,12 +26,12 @@ def main() -> int:
     args = ap.parse_args()
 
     reports = run_all_planted_control_tracers(include_all_5_langs=args.all_5_langs)
-    all_ok = True
+    if not reports:
+        raise RuntimeError("No RLVR controls ran")
     for rep in reports:
         status = "PASS" if rep.all_passed else "FAIL"
         print(f"[{status}] {rep.summary()}")
         if not rep.all_passed:
-            all_ok = False
             for row in rep.results:
                 if not row["control_ok"]:
                     print(f"       - {row['name']}: {row['failures']} ({row['diagnostics']})")
@@ -45,7 +45,7 @@ def main() -> int:
             ),
             encoding="utf-8",
         )
-    return 0 if all_ok else 1
+    return 0 if all(rep.all_passed for rep in reports) else 1
 
 
 if __name__ == "__main__":

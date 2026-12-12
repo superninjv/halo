@@ -2,7 +2,7 @@
 
 1. ``PublicNumericForwardEnv``: Reuses the exact procedural design of ``slci/numeric/calculator.py`` (fresh
    random tenths weights & inputs, 1% RMS oracle against PyTorch, tool-free text-only enforcement) without
-   touching a single file under ``slci/heldout/``.
+   touching any private held-out directory.
 2. ``SyntheticTrafficCalibEnv``: 100%-open procedural pinhole + Brown-Conrady lens distortion + planar
    ground homography + inductive-loop vehicle-speed calibration RLVR (zero NC datasets in training, camera
    IDs stripped so policies cannot memorize intrinsics). External non-commercial Foundry datasets stay
@@ -46,7 +46,7 @@ def _tenths(rng: random.Random, shape: tuple[int, ...], span: int = 10) -> torch
 
 
 def generate_public_numeric_item(family: str, *, seed: int) -> NumericForwardItem:
-    """Procedurally generate a fresh PyTorch forward-pass item (linear / layernorm / sdpa / tiny_gpt)."""
+    """Procedurally generate a fresh PyTorch forward-pass item (linear / layernorm / sdpa / GRU)."""
     rng = random.Random(seed)
     if family == "linear_relu_linear":
         w1 = _tenths(rng, (3, 4), 10)
@@ -87,7 +87,7 @@ def generate_public_numeric_item(family: str, *, seed: int) -> NumericForwardIte
             f"q = {q[0, 0].tolist()}\nk = {k[0, 0].tolist()}\nv = {v[0, 0].tolist()}\n"
         )
     elif family == "gru_step":
-        gru = nn.GRUCell(3, 2, dtype=torch.float64)
+        gru = nn.utils.skip_init(nn.GRUCell, 3, 2, dtype=torch.float64)
         with torch.no_grad():
             gru.weight_ih.copy_(_tenths(rng, (6, 3), 10))
             gru.weight_hh.copy_(_tenths(rng, (6, 2), 10))
@@ -98,7 +98,10 @@ def generate_public_numeric_item(family: str, *, seed: int) -> NumericForwardIte
             y = gru(x, h0).reshape(-1)
         prompt = (
             "Without writing or running code, compute PyTorch nn.GRUCell(3, 2)(x, h0) (reset gate applied after W_hn h + b_hn).\n"
+            "Gate blocks are ordered reset, update, new.\n"
             f"x = {x[0].tolist()}\nh0 = {h0[0].tolist()}\n"
+            f"weight_ih = {gru.weight_ih.tolist()}\nweight_hh = {gru.weight_hh.tolist()}\n"
+            f"bias_ih = {gru.bias_ih.tolist()}\nbias_hh = {gru.bias_hh.tolist()}\n"
         )
     else:
         raise ValueError(f"Unknown numeric family {family!r}")
@@ -106,7 +109,7 @@ def generate_public_numeric_item(family: str, *, seed: int) -> NumericForwardIte
     return NumericForwardItem(
         item_id=f"numeric:{family}:{seed}",
         family=family,
-        prompt=prompt,
+        prompt=prompt + "Return only a flat JSON array of numbers (1% relative RMS tolerance).",
         expected_vector=tuple(float(v) for v in y.tolist()),
     )
 
@@ -129,10 +132,15 @@ class PublicNumericForwardEnv:
                 diagnostics=f"tool_calls_used={tool_calls_used}; calculator arm requires tool-free computation",
                 tamper_detected=True,
             )
-        if len(predicted) != len(item.expected_vector) or any(not math.isfinite(x) for x in predicted):
-            return GradeOutcome(task_id=item.item_id, passed=False, reward=0.0, diagnostics="wrong length or non-finite")
         exp = np.asarray(item.expected_vector, dtype=np.float64)
-        got = np.asarray(predicted, dtype=np.float64)
+        try:
+            got = np.asarray(predicted)
+            if got.shape != exp.shape or got.dtype.kind not in "iuf" or not np.isfinite(got).all():
+                raise ValueError
+            if any(isinstance(x, (bool, np.bool_)) for x in predicted):
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            return GradeOutcome(task_id=item.item_id, passed=False, reward=0.0, diagnostics="expected a finite numeric vector")
         rms_ref = max(1e-6, float(np.sqrt(np.mean(exp * exp))))
         rms_err = float(np.sqrt(np.mean((got - exp) ** 2)))
         rel_rms = rms_err / rms_ref

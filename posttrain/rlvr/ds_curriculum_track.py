@@ -72,12 +72,14 @@ def _gen_queue_sched(rng: random.Random, n: int, variant: str) -> str:
     n = max(4, n)
     desks = 2 if variant == "tight_bottleneck" else 3
     t = 0
-    lines = [f"{desks} {n}"]
-    for i in range(n):
+    # Neither task IDs nor input order encode the FIFO schedule.
+    tasks = []
+    for i in rng.sample(range(n), n):
         t += rng.randint(0, 3 if variant == "tight_bottleneck" else 5)
         svc = rng.randint(2, 12)
-        lines.append(f"{i} {t} {svc}")
-    return "\n".join(lines) + "\n"
+        tasks.append(f"{i} {t} {svc}")
+    rng.shuffle(tasks)
+    return "\n".join([f"{desks} {n}", *tasks]) + "\n"
 
 
 def _oracle_queue_sched(stdin_text: str) -> str:
@@ -166,10 +168,12 @@ def _gen_pq_sched(rng: random.Random, n: int, variant: str) -> str:
     n = max(4, min(1500, n))
     desks = 2
     quantum = 6 if variant == "fast_aging" else 12
-    t = 0
+    # Exercise simultaneous arrivals after an idle period on both desks.
+    t = rng.randint(1, 3) if variant == "fast_aging" else 0
     lines = [f"{desks} {quantum} {n}"]
     for i in range(n):
-        t += rng.randint(0, 3)
+        if variant != "fast_aging" or i >= desks:
+            t += rng.randint(0, 3)
         svc = rng.randint(3, 10)
         prio = rng.randint(0, 5)  # 0 = highest urgency, 5 = lowest
         lines.append(f"{i} {t} {svc} {prio}")
@@ -192,21 +196,11 @@ def _oracle_pq_sched(stdin_text: str) -> str:
     max_wait = 0
     done_order: list[int] = []
 
+    # Another idle desk may have become free before the last dispatch.
+    start = 0
     while idx < n or waiting:
-        if not waiting:
-            next_t = max(desk_free[0], tasks[idx][0])
-            # Advance any desks free before next_t up to next_t? No, earliest free desk handles it at next_t!
-            while idx < n and tasks[idx][0] <= next_t:
-                waiting.append(tasks[idx])
-                idx += 1
-            now = next_t
-        else:
-            now = desk_free[0]
-            while idx < n and tasks[idx][0] <= now:
-                waiting.append(tasks[idx])
-                idx += 1
         avail = heapq.heappop(desk_free)
-        start = now if now >= avail else avail
+        start = max(avail, start if waiting else tasks[idx][0])
         while idx < n and tasks[idx][0] <= start:
             waiting.append(tasks[idx])
             idx += 1
@@ -243,9 +237,10 @@ def main() -> None:
     waiting = []
     idx = tot_wait = hi_wait = max_wait = 0
     h, mask = 14695981039346656037, (1 << 64) - 1
+    start = 0
     while idx < n or waiting:
         avail = heapq.heappop(desk_free)
-        start = avail if waiting else max(avail, tasks[idx][0])
+        start = max(avail, start if waiting else tasks[idx][0])
         while idx < n and tasks[idx][0] <= start:
             waiting.append(tasks[idx]); idx += 1
         best_i = min(range(len(waiting)), key=lambda i: (max(0, waiting[i][3] - (start - waiting[i][0]) // q), waiting[i][0], waiting[i][1]))
@@ -449,7 +444,7 @@ class BalancedBSTEnv:
     """Stage 2 RLVR verifier for Jack's generic Balanced BST against SCOWL-35 + structural invariants."""
 
     def __init__(self, *, runner: SandboxRunner | None = None) -> None:
-        self.runner = runner or SandboxRunner(core=0, allow_fallback=True)
+        self.runner = runner or SandboxRunner()
 
     def make_task(self, *, seed: int = 20261127) -> TaskSpec:
         prompt = (
@@ -944,7 +939,7 @@ class BalancedTreeVariantsEnv:
     """Reuses the Stage 2 SCOWL-35 invariant grader across AVL, Red-Black, and 2-3 balanced trees for free."""
 
     def __init__(self, *, runner: SandboxRunner | None = None) -> None:
-        self.runner = runner or SandboxRunner(core=0, allow_fallback=True)
+        self.runner = runner or SandboxRunner()
 
     def make_task(self, variant: str = "avl_tree", *, seed: int = 20261127) -> TaskSpec:
         if variant not in SELF_BALANCING_VARIANTS:
@@ -1266,7 +1261,7 @@ class LazyWordLadderGraphEnv:
     """Stage 3 Flagship RLVR verifier for Jack's Lazy Implicit WordGraph + BFS over SCOWL-35."""
 
     def __init__(self, *, runner: SandboxRunner | None = None) -> None:
-        self.runner = runner or SandboxRunner(core=0, allow_fallback=True)
+        self.runner = runner or SandboxRunner()
 
     def make_task(self, *, seed: int = 20261127) -> TaskSpec:
         prompt = (
@@ -1371,19 +1366,17 @@ class LazyWordLadderGraphEnv:
 def _gen_weighted_ladder(rng: random.Random, n: int, variant: str) -> str:
     # Uses real SCOWL-35 4-letter (small edge sizes) and 5-letter (large/bench) dictionaries!
     word_len = 5 if (n >= 40 or variant == "scowl5_weighted") else 4
-    wlist = load_scowl_words(word_len)
-    if n < 20:
-        # Compact connected cluster around 'cold' for tiny edge cases
-        subset = wlist[: max(60, min(len(wlist), n * 15))]
-        if "cold" not in subset and word_len == 4:
-            subset = sorted(set(subset + ["cold", "cord", "word", "ward", "warm", "head", "held", "hell", "tell", "tall", "tail"]))
-    else:
-        subset = wlist
+    subset = load_scowl_words(word_len)
     q_cnt = max(2, min(14, n // 4 + 2))
     weighted = 1 if variant == "scowl5_weighted" else 0
-    # Mix canonical hard SCOWL pairs + random pairs
     queries: list[tuple[str, str]] = []
-    if word_len == 5:
+    if n < 20:
+        # Include a complete ladder even when the alphabetical prefix is disconnected.
+        subset = subset[: max(60, n * 15)]
+        ladder = ["abide", "abode", "above"] if word_len == 5 else ["cold", "cord", "word", "ward", "warm"]
+        subset = sorted(set(subset + ladder))
+        queries.append((ladder[0], ladder[-1]))
+    elif word_len == 5:
         seeds = [("sleep", "dream"), ("black", "white"), ("heart", "brain"), ("stone", "bread"), ("water", "flame"), ("river", "ocean")]
         queries.extend(seeds[: min(len(seeds), q_cnt)])
     elif word_len == 4 and len(subset) >= 1800:
@@ -1618,6 +1611,7 @@ CURRICULUM_ALGO_CATALOG: dict[str, AlgoProblem] = {
         statement=(
             "Read `K N` (K service desks, N tasks), then N lines `id arrival_time service_time`. "
             "Serve tasks strictly in FIFO `(arrival_time, id)` order on the earliest available desk. "
+            "Count waiting tasks on [arrival_time, start_time); hash IDs sorted by (start_time, id). "
             "Print `<total_wait> <max_wait> <max_waiting_queue_len> <fnv1a_of_ids_by_start_time>`."
         ),
         edge_sizes=(6, 24, 128),

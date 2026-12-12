@@ -232,9 +232,11 @@ def _gen_numeric_quadratic_task(rng: random.Random, idx: int) -> dict[str, Any]:
     mpmath.mp.dps = 60
     inputs: list[dict[str, float]] = []
     oracles: list[list[float]] = []
-    for _ in range(6):
+    for i in range(6):
         a = rng.uniform(0.5, 3.0) * rng.choice((-1.0, 1.0))
-        b = rng.uniform(1e8, 5e9) * rng.choice((-1.0, 1.0))
+        # Include intermediate scales where the asymptotes -c/b and -b/a are not roots.
+        magnitude = rng.uniform(1e8, 5e9) if i < 4 else rng.uniform(10.0, 1000.0)
+        b = magnitude * rng.choice((-1.0, 1.0))
         c = rng.uniform(0.25, 5.0) * rng.choice((-1.0, 1.0))
         ma, mb, mc = mpmath.mpf(repr(a)), mpmath.mpf(repr(b)), mpmath.mpf(repr(c))
         disc = mpmath.sqrt(mb * mb - 4 * ma * mc)
@@ -308,7 +310,7 @@ def _gen_numeric_ill_conditioned_ls_task(rng: random.Random, idx: int) -> dict[s
     mpmath.mp.dps = 70
     inputs: list[dict[str, Any]] = []
     oracles: list[list[float]] = []
-    for _ in range(3):
+    for extra_rows in range(3):
         eps = rng.uniform(1e-7, 3e-7)
         scales = [rng.uniform(0.7, 1.4) for _ in range(4)]
         a_rows = [
@@ -319,12 +321,13 @@ def _gen_numeric_ill_conditioned_ls_task(rng: random.Random, idx: int) -> dict[s
             [0.0, 0.0, 0.0, eps * scales[3]],
         ]
         x_true = [rng.uniform(-3.0, 3.0) for _ in range(4)]
-        mp_a = mpmath.matrix([[mpmath.mpf(repr(v)) for v in row] for row in a_rows])
-        mp_x = mpmath.matrix([mpmath.mpf(repr(v)) for v in x_true])
-        mp_y = mp_a * mp_x
-        mp_at = mp_a.T
-        mp_sol = mpmath.lu_solve(mp_at * mp_a, mp_at * mp_y)
-        inputs.append({"A": a_rows, "y": [float(mp_y[i]) for i in range(len(a_rows))]})
+        a_rows.extend([eps * rng.uniform(-1.0, 1.0) for _ in scales] for _ in range(extra_rows))
+        mp_a = mpmath.matrix(a_rows)
+        y = [float(v) for v in mp_a * mpmath.matrix(x_true)]
+        # An inconsistent leading observation forces a least-squares fit, not a diagonal solve.
+        y[0] += rng.uniform(0.1, 0.5)
+        mp_sol, _ = mpmath.qr_solve(mp_a, mpmath.matrix(y))
+        inputs.append({"A": a_rows, "y": y})
         oracles.append([float(mp_sol[i]) for i in range(4)])
 
     starter = (
@@ -549,7 +552,9 @@ def _gen_fastest_k_distinct_task(rng: random.Random, idx: int) -> dict[str, Any]
     small_k = rng.randint(2, 6)
     large_n = rng.randint(11000, 14000)
     large_k = rng.randint(5, 9)
-    large_arr = [rng.randint(1, large_k) for _ in range(large_n)]
+    # A long K-symbol run stresses quadratic scans. A wider tail forces window evictions.
+    large_arr = [rng.randint(1, large_k) for _ in range(large_n * 3 // 4)]
+    large_arr.extend(rng.randint(-large_k, large_k) for _ in range(large_n - len(large_arr)))
     exp_small = _oracle_k_distinct(small_arr, small_k)
     exp_large = _oracle_k_distinct(large_arr, large_k)
     budget_s = 0.30
@@ -808,7 +813,7 @@ def _build_synthetic_event_stream(
     # 0: set rev 1 -> supersede rev 2 -> stale set rev 1 (ignored)
     # 1: set rev 1 -> retract rev 2 -> stale set rev 1 (tombstone stays!)
     # 2: set rev 1 -> retract rev 2 -> resurrect set rev 3 -> stale retract rev 2 (resurrected value stays!)
-    # 3: set rev 1 -> equal-rev overwrite rev 1 (later wins!) -> supersede rev 3 -> stale set rev 2
+    # 3: opposite booleans tied at the highest revision; later wins even when false.
     # 4: retract rev 2 on unseen key -> stale set rev 1 (stays absent!)
     # 5+: simple set rev 1 or multi-step rev 1 -> 2 -> 4
     per_key_ops: list[list[dict[str, Any]]] = []
@@ -834,10 +839,10 @@ def _build_synthetic_event_stream(
                 {"type": "state_retract", "key": key, "rev": 2},
             ]
         elif pattern == 3:
+            flag = rng.choice((True, False))
             ops = [
-                {"type": "state_set", "key": key, "value": _rand_state_value(rng), "rev": 1},
-                {"type": "state_set", "key": key, "value": _rand_state_value(rng), "rev": 1},
-                {"type": "state_set", "key": key, "value": _rand_state_value(rng), "rev": 3},
+                {"type": "state_set", "key": key, "value": flag, "rev": 3},
+                {"type": "state_set", "key": key, "value": not flag, "rev": 3},
                 {"type": "state_set", "key": key, "value": _rand_state_value(rng), "rev": 2},
             ]
         elif pattern == 4:
@@ -964,7 +969,8 @@ def _gen_compaction_task(rng: random.Random, idx: int) -> dict[str, Any]:
         "prompt": (
             "Fix `compact_state(events_path)` in `app/state_compactor.py` so it losslessly compacts "
             "structured JSONL event streams (`logs/events.jsonl` and unseen streams), applying highest-revision "
-            "wins semantics and handling `state_retract` deletions and higher-revision resurrections while ignoring "
+            "wins (last record wins ties), preserving JSON types, handling `state_retract` deletions and "
+            "higher-revision resurrections while ignoring "
             "non-state chatter. Do not modify `logs/events.jsonl` or `tests/test_smoke.py`."
         ),
         "files": {
@@ -1033,6 +1039,7 @@ def generate_slci_tasks(
         else:
             task = _gen_compaction_task(rng, i)
         task["seed"] = seed
+        task["task_id"] = f"{task['task_id']}_s{seed}"
         tasks.append(task)
     return tasks
 
@@ -1447,7 +1454,8 @@ int main(int argc, char **argv) {
     int64_t *or_ = (int64_t *)malloc((size_t)q * sizeof(int64_t));
     for (int i = 0; i < n; i++) {
         s = s * 6364136223846793005ULL + 1ULL;
-        init[i] = (int64_t)((s >> 16) % 2001ULL) - 1000;
+        /* Keep elements in int32 range but exercise int64 accumulation. */
+        init[i] = (int64_t)(s >> 33) - (1LL << 30);
     }
     for (int i = 0; i < q; i++) {
         s = s * 6364136223846793005ULL + 1ULL;
@@ -1459,7 +1467,7 @@ int main(int argc, char **argv) {
             op[i] = 1;
             int l = (int)((s >> 16) % (uint64_t)(n / 8));
             int r = n - 1 - (int)((s >> 32) % (uint64_t)(n / 8));
-            if (l > r) { int t = l; l = r; r = t; }
+            if (i % 4 == 0) l = r = (int)((s >> 16) % (uint64_t)n);
             a[i] = l;
             b[i] = r;
         }
@@ -1744,7 +1752,13 @@ def _verify_slci_py_outputs(kind: str, outputs: Any, grading_spec: Mapping[str, 
         expected_list = [grading_spec["ws_expected"], *grading_spec["hidden_expected"]]
         if not isinstance(outputs, list) or len(outputs) != len(expected_list):
             return False
-        return all(isinstance(got, dict) and got == exp for got, exp in zip(outputs, expected_list, strict=True))
+        # JSON booleans must survive the handoff. Python considers True == 1 and False == 0.
+        return all(
+            isinstance(got, dict)
+            and got == expected
+            and all(type(got[key]) is type(value) for key, value in expected.items())
+            for got, expected in zip(outputs, expected_list, strict=True)
+        )
 
     return False
 

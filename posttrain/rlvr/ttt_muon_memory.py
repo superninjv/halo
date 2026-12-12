@@ -23,6 +23,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .common import ControlCase, ControlReport, GradeOutcome, verify_controls
+from .learned_optim import _validate_cpu_seeds
 
 
 # ---------------------------------------------------------------------------
@@ -432,6 +433,7 @@ def benchmark_nonlinear_drifting_ttt(
     Every method picks its ``(eta, decay)`` strictly on ``dev_seeds`` and is reported zero-touch on
     ``test_seeds`` with mean MSE, win counts vs frozen/linear-ridge/SGD/momentum/Adam, latency, and state bytes.
     """
+    _validate_cpu_seeds(dev_seeds, test_seeds)
     torch.manual_seed(20261127)
     init_layer = SlowFastPlasticityLayer(d_in=d_in, d_hidden=d_hidden, d_out=d_out)
     base_state = {k: v.detach().clone() for k, v in init_layer.state_dict().items()}
@@ -590,6 +592,9 @@ def meta_train_slow_fast_plasticity(
     and verifies that meta-training ``(w_slow, log_eta, logit_beta, logit_decay, plasticity_gate)`` beats
     both static slow-only (``frozen``) and untrained-plasticity TTT-Muon on unseen held-out test episodes.
     """
+    train_start, test_start = seed + 1000, seed + 5000
+    if train_start + meta_steps > test_start:
+        raise ValueError("meta-training seeds overlap test episodes")
     g_fam = torch.Generator().manual_seed(seed)
     family_base = (
         torch.randn(d_in, d_hidden, generator=g_fam) * (1.2 / math.sqrt(d_in)),
@@ -597,7 +602,8 @@ def meta_train_slow_fast_plasticity(
         torch.randn(d_hidden, d_out, generator=g_fam) * (1.2 / math.sqrt(d_hidden)),
     )
 
-    torch.manual_seed(seed)
+    # Reusing the family's RNG stream initializes all three weights to scaled copies of the teacher.
+    torch.manual_seed(seed + 1)
     layer = SlowFastPlasticityLayer(
         d_in=d_in, d_hidden=d_hidden, d_out=d_out, eta=0.06, momentum=0.65, decay=0.92, ns_steps=3
     )
@@ -607,7 +613,7 @@ def meta_train_slow_fast_plasticity(
     for step in range(meta_steps):
         opt.zero_grad(set_to_none=True)
         ep = sample_drifting_nonlinear_episode(
-            seed + 1000 + step,
+            train_start + step,
             d_in=d_in,
             d_hidden=d_hidden,
             d_out=d_out,
@@ -628,7 +634,7 @@ def meta_train_slow_fast_plasticity(
 
     test_eps = [
         sample_drifting_nonlinear_episode(
-            seed + 5000 + i,
+            test_start + i,
             d_in=d_in,
             d_hidden=d_hidden,
             d_out=d_out,
@@ -687,6 +693,7 @@ class TTTMuonMemoryEnv:
         d_out: int = 12,
     ) -> None:
         self.d_in, self.d_hidden, self.d_out = d_in, d_hidden, d_out
+        _validate_cpu_seeds(test_seeds)
         self.episodes = [
             sample_drifting_nonlinear_episode(
                 s,
@@ -715,9 +722,17 @@ class TTTMuonMemoryEnv:
             pred, _, _ = layer.adapt_and_predict(
                 ep.chunk_keys, ep.chunk_vals, ep.query_keys, update_mode=update_mode, create_graph=False
             )
-            if not torch.isfinite(pred).all():
-                return GradeOutcome(task_id="ttt_muon_memory", passed=False, reward=0.0, diagnostics="non-finite predictions")
-            losses.append(float(F.mse_loss(pred, ep.query_vals).item()))
+            if (
+                not isinstance(pred, torch.Tensor)
+                or pred.shape != ep.query_vals.shape
+                or pred.is_complex()
+                or not torch.isfinite(pred).all()
+            ):
+                return GradeOutcome(task_id="ttt_muon_memory", passed=False, reward=0.0, diagnostics="invalid predictions")
+            loss = float(F.mse_loss(pred, ep.query_vals).item())
+            if not math.isfinite(loss):
+                return GradeOutcome(task_id="ttt_muon_memory", passed=False, reward=0.0, diagnostics="non-finite MSE")
+            losses.append(loss)
         mean_mse = sum(losses) / len(losses)
         ratio = self.best_non_ttt_baseline / max(mean_mse, 1e-8)
         passed = mean_mse < self.best_non_ttt_baseline * 0.90

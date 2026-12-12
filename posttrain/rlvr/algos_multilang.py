@@ -275,7 +275,8 @@ def resolve_best_compiler(language: str, *, prefer_clang: bool = False) -> Compi
             compile_argv=("go", "build", "-ldflags=-s -w", "-o", "solve", "solve.go"),
             run_argv=("./solve",),
             binary_name="solve",
-            env_overrides=(("GOCACHE", ".gocache"), ("GOPATH", ".gopath"), ("CGO_ENABLED", "0")),
+            # Go puts its cache and workspace under the sandbox’s private HOME.
+            env_overrides=(("CGO_ENABLED", "0"),),
         )
     if lang == "python":
         return CompilerSpec(
@@ -1805,7 +1806,7 @@ class MultiLangAlgoBenchEnv:
         speed_plateau_ratio: float = 0.55,
         ref_cache_ttl_s: float = 300.0,
     ) -> None:
-        self.runner = runner or SandboxRunner(core=0, allow_fallback=True)
+        self.runner = runner or SandboxRunner()
         self.bench_repeats = max(1, bench_repeats)
         self.bench_inner_runs = max(1, bench_inner_runs)
         self.auto_batch_min_s = max(0.0, auto_batch_min_s)
@@ -1919,9 +1920,7 @@ class MultiLangAlgoBenchEnv:
         with tempfile.TemporaryDirectory(prefix=f"rlvr_{spec.language}_") as tmp:
             wd = pathlib.Path(tmp)
             (wd / spec.source_name).write_text(source_code, encoding="utf-8")
-            env_map = {k: str(wd / v) for k, v in spec.env_overrides}
-            for p in env_map.values():
-                pathlib.Path(p).mkdir(parents=True, exist_ok=True)
+            env_map = dict(spec.env_overrides)
 
             build_s = 0.0
             bin_bytes = 0
@@ -1977,6 +1976,8 @@ class MultiLangAlgoBenchEnv:
                     pin_core=True,
                     writable_workdir=False,
                 )
+                if res.output_limit_exceeded:
+                    return False, None, f"output_limit_exceeded on correctness case {idx}", {"case": idx}
                 if res.timed_out:
                     return False, None, f"timeout on correctness case {idx}", {"case": idx}
                 if res.returncode != 0:
@@ -2068,11 +2069,13 @@ class MultiLangAlgoBenchEnv:
 
             def _run_bench_batch(k_runs: int) -> tuple[bool, list[float], list[float], list[int], str, str, str]:
                 if k_runs > 1:
+                    # Frame each text answer with NUL so a fast, empty inner run cannot hide behind the last one.
                     (wd / "bench.in").write_bytes(bench_bytes)
                     b_argv: Sequence[str] = (
                         "/bin/sh",
                         "-c",
-                        f"i=1; while [ $i -lt {k_runs} ]; do {cmd_str} < bench.in > /dev/null || exit 1; i=$((i+1)); done; {cmd_str} < bench.in",
+                        f"i=1; while [ $i -lt {k_runs} ]; do {cmd_str} < bench.in || exit 1; "
+                        f"printf '\\000'; i=$((i+1)); done; {cmd_str} < bench.in",
                     )
                     b_stdin = b""
                     b_timeout = min(time_limit_s * k_runs, max(time_limit_s * 2.0, 12.0))
@@ -2085,7 +2088,7 @@ class MultiLangAlgoBenchEnv:
                 t_list: list[float] = []
                 c_list: list[float] = []
                 rss_list: list[int] = []
-                out_ref: str | None = None
+                out_ref = expected_bench
                 s_mode = "unknown"
                 for rep in range(self.bench_repeats):
                     r = self.runner.run(
@@ -2104,11 +2107,17 @@ class MultiLangAlgoBenchEnv:
                     if r.timed_out or r.returncode != 0:
                         err = r.stderr.decode("utf-8", errors="replace")[:300]
                         return False, [], [], [], "", s_mode, f"bench_failed rep={rep} rc={r.returncode}: {err}"
-                    out_s = r.stdout.decode("utf-8", errors="replace").strip()
-                    if out_ref is None:
-                        out_ref = out_s
-                    elif out_s != out_ref:
-                        return False, [], [], [], "", s_mode, "non_deterministic_output_across_bench_repeats"
+                    if r.output_limit_exceeded:
+                        return False, [], [], [], "", s_mode, "output_limit_exceeded on benchmark"
+                    outputs = r.stdout.split(b"\0", k_runs)
+                    if len(outputs) != k_runs:
+                        return False, [], [], [], "", s_mode, "invalid_bench_output_framing"
+                    for output in outputs:
+                        out_s = output.decode("utf-8", errors="replace").strip()
+                        if out_ref is None:
+                            out_ref = out_s
+                        elif out_s != out_ref:
+                            return False, [], [], [], "", s_mode, "non_deterministic_output_across_bench_repeats"
                     t_list.append(r.wall_s / k_runs)
                     c_list.append(r.cpu_s / k_runs)
                     rss_list.append(r.max_rss_kb)
@@ -2163,9 +2172,21 @@ class MultiLangAlgoBenchEnv:
         baseline_time_s: float | None = None,
     ) -> GradeOutcome:
         """Grade a candidate source program for exact correctness and speed vs compiled reference."""
-        prob = ALGO_CATALOG[task.metadata["problem_id"]]
-        lang = task.metadata["language"]
-        seed = int(task.metadata["seed"])
+        # TaskSpec is frozen, but its metadata can still drift between sampling and grading.
+        problem_id = task.metadata.get("problem_id")
+        lang = task.metadata.get("language")
+        mode = task.metadata.get("mode", "from_scratch")
+        seed = task.metadata.get("seed")
+        if (
+            task.family != "algos_multilang"
+            or task.task_id != f"algo:{problem_id}:{lang}:{mode}:{seed}"
+            or problem_id not in ALGO_CATALOG
+            or lang not in SUPPORTED_LANGUAGES
+            or mode not in ("from_scratch", "optimize")
+            or type(seed) is not int
+        ):
+            return GradeOutcome(task_id=task.task_id, passed=False, reward=0.0, diagnostics="invalid_algo_task")
+        prob = ALGO_CATALOG[problem_id]
         spec = resolve_best_compiler(lang, prefer_clang=self.prefer_clang)
 
         rng = random.Random(seed)
@@ -2258,7 +2279,7 @@ class MultiLangAlgoBenchEnv:
         )
 
         # In optimize mode, automatically benchmark the starting slow baseline using best of available compilers.
-        if baseline_time_s is None and task.metadata.get("mode") == "optimize":
+        if baseline_time_s is None and mode == "optimize":
             slow_src = SLOW_BASELINES.get((prob.problem_id, lang))
             if slow_src is not None:
                 best_slow: float | None = None
@@ -2279,6 +2300,10 @@ class MultiLangAlgoBenchEnv:
                             best_slow = s_best
                 if best_slow is not None:
                     baseline_time_s = best_slow
+        if mode == "optimize" and (
+            baseline_time_s is None or not math.isfinite(baseline_time_s) or baseline_time_s <= 0
+        ):
+            return GradeOutcome(task_id=task.task_id, passed=False, reward=0.0, diagnostics="invalid_baseline_time")
 
         # Candidate compiler selection: honor an optional safe allowlisted `// COMPILE:` directive;
         # otherwise try available toolchains and score the fastest passing binary (e.g., min(gcc, clang)).
@@ -2291,19 +2316,18 @@ class MultiLangAlgoBenchEnv:
         winning_compiler = cand_specs[0].compile_argv[0] if cand_specs[0].compile_argv else lang
         compiler_timings: dict[str, float] = {}
         for idx_s, cs in enumerate(cand_specs):
-            # If the first toolchain passed ALL correctness cases, secondary toolchains only need bench + 1 sanity case.
-            c_cases = cases if not ok else cases[:1]
+            # A passing build says nothing about the next compiler's binary.
             c_ok, c_t, c_diag, c_info = self._compile_and_measure(
                 source_code,
                 cs,
-                c_cases,
+                cases,
                 bench_inp,
                 time_limit_s=prob.time_limit_s,
                 max_binary_bytes=prob.max_binary_bytes,
                 inner_runs=effective_inner_k,
                 verifier=prob.verify,
-                check_ubsan=(self.run_ubsan and not ok),
-                check_go_vet=(self.strict_hygiene and not ok),
+                check_ubsan=self.run_ubsan,
+                check_go_vet=self.strict_hygiene,
             )
             cname = cs.compile_argv[0] if cs.compile_argv else lang
             if c_ok and c_t is not None:
@@ -2345,7 +2369,6 @@ class MultiLangAlgoBenchEnv:
 
         # Speed ratio vs best compiled reference: 1.0 = parity with optimal compiled ref.
         speed_ratio = ref_t / max(cand_t, 1e-6)
-        mode = str(task.metadata.get("mode", "from_scratch"))
 
         # Hard complexity gate (from_scratch): wrong complexity classes (e.g., O(N^2) sort, O(N^3) edit dist,
         # O(N*W*C) knapsack) that exceed 25ms AND fall below min_speed_ratio hard-fail with 0.0 reward.
@@ -2389,7 +2412,7 @@ class MultiLangAlgoBenchEnv:
         )
         opt_progress: float | None = None
         copied_baseline = False
-        if mode == "optimize" and baseline_time_s is not None and baseline_time_s > 0:
+        if mode == "optimize" and baseline_time_s is not None:
             slow_src_check = SLOW_BASELINES.get((prob.problem_id, lang))
             if slow_src_check is not None and _structural_fingerprint(source_code, lang) == _structural_fingerprint(
                 slow_src_check, lang

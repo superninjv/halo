@@ -17,10 +17,11 @@ Documents longer than `MAX_BIAS_TOKENS` chunk their attention queries automatica
 `[Tq, 24, 1024]` relative-bias table never exceeds ~805 MB regardless of context length.
 """
 
+import hashlib
 import json
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import torch
@@ -41,7 +42,7 @@ from cut.vllm_kernels import (
     softcapped_swiglu,
 )
 from reference.config import L2_CLIP_NORM_EPSILON, ROUTER_WEIGHT_SUM_EPSILON, TextConfig
-from reference.model import Model
+from reference.model import CHECKPOINT_FILE, Model
 
 # Maximum query rows materialized at once in the [Tq, 24, 1024] BF16 relative-bias table
 # (~805 MB at 16,384). Documents longer than this chunk attention queries against full K, V.
@@ -841,6 +842,48 @@ class _PinnedBf16Arena:
         self._offset = 0
 
 
+MTP_UNION_BATCH_SIZES: tuple[int, ...] = (2, 3, 4)
+
+
+@torch.no_grad()
+def accumulate_mtp_union_counts(
+    perm: torch.Tensor,
+    exp_ids: torch.Tensor,
+    topk: int,
+    num_experts: int,
+    doc_starts: list[int],
+    doc_lengths: list[int],
+    union_acc: dict[int, torch.Tensor],
+) -> None:
+    """Accumulate document-aligned K-token verify-batch expert union counts with zero GPU sync.
+
+    For each verify batch size K in ``union_acc``, counts how many non-overlapping K-token windows
+    within each document contain expert ``e`` at least once. Summed across all visits of a physical
+    layer; dividing by ``sum_doc (len(doc) // K)`` yields the exact expected number of reads of
+    expert ``e`` per K-token verify pass across all visits of that layer.
+    """
+    total_slots = int(perm.numel())
+    if total_slots == 0 or not union_acc:
+        return
+    t_mb = total_slots // topk
+    chosen_flat = torch.empty(total_slots, dtype=torch.int64, device=perm.device)
+    chosen_flat.scatter_(0, perm.long(), exp_ids)
+    chosen_dense = chosen_flat.view(t_mb, topk)
+
+    for k_sz, acc in union_acc.items():
+        win_slices = []
+        for ds, dl in zip(doc_starts, doc_lengths, strict=True):
+            n_win = dl // k_sz
+            if n_win > 0:
+                win_slices.append(chosen_dense[ds : ds + n_win * k_sz].reshape(n_win, k_sz * topk))
+        if not win_slices:
+            continue
+        all_wins = torch.cat(win_slices, dim=0)
+        present = torch.zeros((all_wins.shape[0], num_experts), dtype=torch.bool, device=perm.device)
+        present.scatter_(1, all_wins, True)
+        acc.add_(present.sum(dim=0, dtype=torch.float64))
+
+
 @torch.no_grad()
 def gather_moments_streaming(
     directory: Path,
@@ -853,6 +896,7 @@ def gather_moments_streaming(
     yaqa_weights_path: Path | None = None,
     dense_only: bool = False,
     resident: bool = False,
+    cut_specs: list[str] | None = None,
 ) -> dict:
     """Gather exact per-expert gate-up & down Hessians (w^2 x x^T, w^2 a a^T), attention
     moments, final-state moments, and expert usage counts without writing raw activations.
@@ -894,6 +938,7 @@ def gather_moments_streaming(
             cut=cut,
             micro_batch_tokens=micro_batch_tokens,
             kcfg=kcfg,
+            cut_specs=cut_specs,
         )
     model = load_model(directory, cut=cut, resident=resident)
     try:
@@ -908,9 +953,22 @@ def gather_moments_streaming(
             yaqa_weighted=yaqa_weights_path is not None,
             dense_only=dense_only,
             resident=resident,
+            cut_specs=cut_specs,
+            checkpoint_dir=directory,
         )
     finally:
         model.expert_layers.drop()
+
+
+def _sha256_file_stream(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _gather_moments_loop(
@@ -925,6 +983,8 @@ def _gather_moments_loop(
     yaqa_weighted: bool,
     dense_only: bool,
     resident: bool,
+    cut_specs: list[str] | None = None,
+    checkpoint_dir: Path | None = None,
 ) -> dict:
     fast_w = FastWeights(model)
     config = model.config
@@ -1107,17 +1167,20 @@ def _gather_moments_loop(
     tok_counts: torch.Tensor | None = None
     w_sum: torch.Tensor | None = None
     w2_sum: torch.Tensor | None = None
+    union_counts: dict[int, torch.Tensor] | None = None
     gu_stage: torch.Tensor | None = None
     dn_stage: torch.Tensor | None = None
     tok_stage: torch.Tensor | None = None
     w_stage: torch.Tensor | None = None
     w2_stage: torch.Tensor | None = None
+    union_stage: dict[int, torch.Tensor] | None = None
     if not dense_only:
         h_gu_triu = torch.zeros((num_experts, triu_gu), dtype=torch.float32, device=device)
         h_dn_triu = torch.zeros((num_experts, triu_dn), dtype=torch.float32, device=device)
         tok_counts = torch.zeros(num_experts, dtype=torch.float64, device=device)
         w_sum = torch.zeros(num_experts, dtype=torch.float64, device=device)
         w2_sum = torch.zeros(num_experts, dtype=torch.float64, device=device)
+        union_counts = {k: torch.zeros(num_experts, dtype=torch.float64, device=device) for k in MTP_UNION_BATCH_SIZES}
         if use_pinned_stage:
             try:
                 gu_stage = torch.empty((num_experts, triu_gu), dtype=torch.float32, pin_memory=True)
@@ -1125,18 +1188,21 @@ def _gather_moments_loop(
                 tok_stage = torch.empty(num_experts, dtype=torch.float64, pin_memory=True)
                 w_stage = torch.empty(num_experts, dtype=torch.float64, pin_memory=True)
                 w2_stage = torch.empty(num_experts, dtype=torch.float64, pin_memory=True)
+                union_stage = {k: torch.empty(num_experts, dtype=torch.float64, pin_memory=True) for k in MTP_UNION_BATCH_SIZES}
             except RuntimeError as exc:
                 print(
                     f"gather_moments_streaming: pinned moment stage allocation failed ({exc}); using pageable stage",
                     flush=True,
                 )
                 gu_stage = dn_stage = tok_stage = w_stage = w2_stage = None
+                union_stage = None
         if gu_stage is None:
             gu_stage = torch.empty((num_experts, triu_gu), dtype=torch.float32)
             dn_stage = torch.empty((num_experts, triu_dn), dtype=torch.float32)
             tok_stage = torch.empty(num_experts, dtype=torch.float64)
             w_stage = torch.empty(num_experts, dtype=torch.float64)
             w2_stage = torch.empty(num_experts, dtype=torch.float64)
+            union_stage = {k: torch.empty(num_experts, dtype=torch.float64) for k in MTP_UNION_BATCH_SIZES}
 
     for sb_idx, sb_docs in enumerate(super_batches):
         # Pack super-batch into micro-batches of <= micro_batch_tokens for GPU execution.
@@ -1223,13 +1289,17 @@ def _gather_moments_loop(
             if not dense_only:
                 assert h_gu_triu is not None and h_dn_triu is not None
                 assert tok_counts is not None and w_sum is not None and w2_sum is not None
+                assert union_counts is not None
                 h_gu_triu.zero_()
                 h_dn_triu.zero_()
                 tok_counts.zero_()
                 w_sum.zero_()
                 w2_sum.zero_()
+                for uc in union_counts.values():
+                    uc.zero_()
             attn_sums: dict[str, torch.Tensor] = {}
             active_tok_slice = [0, 0]
+            active_batch_ref: list[PackedBatch | None] = [None]
 
             yaqa_hit_gpu = torch.zeros((), dtype=torch.int64, device=device) if yaqa_w is not None else None
             yaqa_total_rows = [0]
@@ -1259,6 +1329,17 @@ def _gather_moments_loop(
                 flat_w_d = flat_w.double()
                 w_sum.index_add_(0, exp_ids, flat_w_d)
                 w2_sum.index_add_(0, exp_ids, flat_w_d.square())
+                cur_batch = active_batch_ref[0]
+                if cur_batch is not None and union_counts is not None:
+                    accumulate_mtp_union_counts(
+                        perm,
+                        exp_ids,
+                        topk,
+                        num_experts,
+                        cur_batch.doc_starts,
+                        cur_batch.lengths,
+                        union_counts,
+                    )
 
                 if yaqa_w is not None:
                     s0, s1 = active_tok_slice
@@ -1326,6 +1407,7 @@ def _gather_moments_loop(
             for st_idx, st in enumerate(mb_states):
                 active_tok_slice[0], active_tok_slice[1] = st["tok_start"], st["tok_end"]
                 batch = st["batch"]
+                active_batch_ref[0] = batch
                 hidden_cpu = st["hidden"]
                 cur_slot = st_idx & 1
 
@@ -1399,24 +1481,32 @@ def _gather_moments_loop(
             if not dense_only:
                 assert gu_stage is not None and dn_stage is not None
                 assert tok_stage is not None and w_stage is not None and w2_stage is not None
-                # Enqueue all 5 visit-export D2H copies into reusable pinned buffers and wait ONCE.
+                assert union_counts is not None and union_stage is not None
+                # Enqueue all visit-export D2H copies into reusable pinned buffers and wait ONCE.
                 non_blk = use_prefetch and gu_stage.is_pinned()
                 gu_stage.copy_(h_gu_triu, non_blocking=non_blk)
                 dn_stage.copy_(h_dn_triu, non_blocking=non_blk)
                 tok_stage.copy_(tok_counts, non_blocking=non_blk)
                 w_stage.copy_(w_sum, non_blocking=non_blk)
                 w2_stage.copy_(w2_sum, non_blocking=non_blk)
+                for k_sz in MTP_UNION_BATCH_SIZES:
+                    union_stage[k_sz].copy_(union_counts[k_sz], non_blocking=non_blk)
                 if non_blk:
                     torch.cuda.current_stream(device).synchronize()
                 if in_ram_moments:
                     if layer not in host_moments:
-                        host_moments[layer] = {
+                        hm_entry = {
                             "gate_up_triu": torch.empty(gu_stage.shape, dtype=gu_stage.dtype).copy_(gu_stage),
                             "down_triu": torch.empty(dn_stage.shape, dtype=dn_stage.dtype).copy_(dn_stage),
                             "tokens": torch.empty(tok_stage.shape, dtype=tok_stage.dtype).copy_(tok_stage),
                             "weight": torch.empty(w_stage.shape, dtype=w_stage.dtype).copy_(w_stage),
                             "weight_squared": torch.empty(w2_stage.shape, dtype=w2_stage.dtype).copy_(w2_stage),
                         }
+                        for k_sz in MTP_UNION_BATCH_SIZES:
+                            hm_entry[f"union_k{k_sz}"] = torch.empty(
+                                union_stage[k_sz].shape, dtype=union_stage[k_sz].dtype
+                            ).copy_(union_stage[k_sz])
+                        host_moments[layer] = hm_entry
                     else:
                         acc = host_moments[layer]
                         acc["gate_up_triu"].add_(gu_stage)
@@ -1424,17 +1514,19 @@ def _gather_moments_loop(
                         acc["tokens"].add_(tok_stage)
                         acc["weight"].add_(w_stage)
                         acc["weight_squared"].add_(w2_stage)
+                        for k_sz in MTP_UNION_BATCH_SIZES:
+                            acc[f"union_k{k_sz}"].add_(union_stage[k_sz])
                 else:
-                    _add_packed_moments_file(
-                        out_directory / f"layer{layer:02d}.moments.safetensors",
-                        {
-                            "gate_up_triu": gu_stage,
-                            "down_triu": dn_stage,
-                            "tokens": tok_stage,
-                            "weight": w_stage,
-                            "weight_squared": w2_stage,
-                        },
-                    )
+                    payload = {
+                        "gate_up_triu": gu_stage,
+                        "down_triu": dn_stage,
+                        "tokens": tok_stage,
+                        "weight": w_stage,
+                        "weight_squared": w2_stage,
+                    }
+                    for k_sz in MTP_UNION_BATCH_SIZES:
+                        payload[f"union_k{k_sz}"] = union_stage[k_sz]
+                    _add_packed_moments_file(out_directory / f"layer{layer:02d}.moments.safetensors", payload)
             attn_cpu = {k: v.double().cpu() for k, v in attn_sums.items()}
             del attn_sums
             if in_ram_moments:
@@ -1479,7 +1571,8 @@ def _gather_moments_loop(
         del mb_states
         pinned_arena.clear()
 
-    del h_gu_triu, h_dn_triu, tok_counts, w_sum, w2_sum, gu_stage, dn_stage, tok_stage, w_stage, w2_stage
+    del h_gu_triu, h_dn_triu, tok_counts, w_sum, w2_sum, union_counts
+    del gu_stage, dn_stage, tok_stage, w_stage, w2_stage, union_stage
 
     if in_ram_moments:
         t_flush = time.time()
@@ -1496,14 +1589,28 @@ def _gather_moments_loop(
         print(f"Flushed in-RAM moments to {out_directory} in {time.time() - t_flush:.1f}s", flush=True)
 
     save_file({"final": final_moments}, out_directory / "final.safetensors")
+    union_batches = {str(k): int(sum(len(d) // k for d in documents)) for k in MTP_UNION_BATCH_SIZES}
+    joined = "\n".join(" ".join(map(str, d)) for d in documents)
+    cfg_p = (checkpoint_dir / "config.json") if checkpoint_dir is not None else None
+    ckpt_p = (checkpoint_dir / CHECKPOINT_FILE) if checkpoint_dir is not None else None
     manifest = {
-        "format": "packed_moments_v1",
+        "format": "packed_moments_v2",
         "dense_only": dense_only,
         "resident": resident,
         "in_ram_moments": in_ram_moments,
         "yaqa_weighted": yaqa_weighted,
+        "num_layers": int(config.num_layers),
+        "num_experts": int(config.experts),
+        "intermediate_size": int(config.expert_intermediate_size),
         "tokens": sum(map(len, documents)),
         "documents": len(documents),
+        "text_sha256": hashlib.sha256(joined.encode()).hexdigest(),
+        "checkpoint_sha256": _sha256_file_stream(ckpt_p) if (ckpt_p is not None and ckpt_p.is_file()) else None,
+        "config_sha256": _sha256_file_stream(cfg_p) if (cfg_p is not None and cfg_p.is_file()) else None,
+        "checkpoint_size": int(ckpt_p.stat().st_size) if (ckpt_p is not None and ckpt_p.is_file()) else None,
+        "settings": asdict(model.settings),
+        "cut": list(cut_specs or []),
+        "union_batches": union_batches,
         "seconds": round(time.time() - started, 1),
     }
     (out_directory / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
@@ -1519,6 +1626,7 @@ def _gather_dense_moments_resident(
     cut: Cut | None = None,
     micro_batch_tokens: int = DEFAULT_BATCH_TOKENS,
     kcfg: KernelConfig | None = None,
+    cut_specs: list[str] | None = None,
 ) -> dict:
     """Fast resident BF16 pass gathering ONLY attention & final-state Gram matrices (~2.6 GB disk).
     Requires >=64 GB GPU VRAM (holds all 24 BF16 expert layers resident once — zero streaming reloads).
@@ -1616,13 +1724,25 @@ def _gather_dense_moments_resident(
             {k: v.double().cpu() for k, v in attn_sums_all[layer].items()},
         )
     save_file({"final": final_moments}, out_directory / "final.safetensors")
+    joined = "\n".join(" ".join(map(str, d)) for d in documents)
+    cfg_p_d = directory / "config.json"
+    ckpt_p_d = directory / CHECKPOINT_FILE
     manifest = {
         "format": "packed_moments_v1",
         "dense_only": True,
         "resident": True,
         "yaqa_weighted": False,
+        "num_layers": int(config.num_layers),
+        "num_experts": int(config.experts),
+        "intermediate_size": int(config.expert_intermediate_size),
         "tokens": total_tokens,
         "documents": len(documents),
+        "text_sha256": hashlib.sha256(joined.encode()).hexdigest(),
+        "checkpoint_sha256": _sha256_file_stream(ckpt_p_d) if ckpt_p_d.is_file() else None,
+        "config_sha256": _sha256_file_stream(cfg_p_d) if cfg_p_d.is_file() else None,
+        "checkpoint_size": int(ckpt_p_d.stat().st_size) if ckpt_p_d.is_file() else None,
+        "settings": asdict(model.settings),
+        "cut": list(cut_specs or []),
         "seconds": round(time.time() - started, 1),
     }
     (out_directory / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")

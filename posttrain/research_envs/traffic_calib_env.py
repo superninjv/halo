@@ -75,6 +75,8 @@ TRAFFIC_SUBTASKS: tuple[str, ...] = (
 LENS_MAX_REPROJ_RMS_PX = 0.75
 SOLAR_MAX_AZIMUTH_ERR_DEG = 1.0
 HOMOGRAPHY_MAX_RMSE_M = 0.35
+HOMOGRAPHY_NUM_CONTROLS = 48
+HOMOGRAPHY_MAX_INLIER_ERRORS = 1  # Allow a borderline correspondence under noisy map and pixel clicks.
 FLOW_MAX_CONSERVATION_RESID = 1e-2
 FLOW_MAX_REL_RMSE = 0.08
 FLOW_MAX_HEALTHY_RMS_Z = 2.0
@@ -528,7 +530,7 @@ def _generate_homography_task(task_idx: int, seed: int) -> dict[str, Any]:
                     img_pts.append([u, v])
         return np.array(map_pts, dtype=float), np.array(img_pts, dtype=float)
 
-    n_train = 48
+    n_train = HOMOGRAPHY_NUM_CONTROLS
     n_outliers = 12  # Exactly 25% gross outliers.
     train_map_clean, train_img_clean = _sample_ground_points(n_train)
     test_map_clean, test_img_clean = _sample_ground_points(40)
@@ -572,7 +574,10 @@ def _generate_homography_task(task_idx: int, seed: int) -> dict[str, Any]:
         "homogeneous ground map coordinates `[w*x_m, w*y_m, w]^T` (in meters).\n\n"
         "Write and run a Python solver (e.g. `solve.py`), verify your inlier transfer errors, and write "
         '`solution.json` with exact keys: `{"H_img_to_map": [[...], [...], [...]], "inlier_indices": [...]}`.\n'
-        "Do not modify files under `data/`. Grading evaluates projection RMSE on hidden held-out test points "
+        "You may instead use `H_map_to_img` for the inverse direction. Report distinct integer correspondence "
+        "IDs in `inlier_indices`. At most "
+        f"{HOMOGRAPHY_MAX_INLIER_ERRORS} total classification error (omitted inlier or included outlier) is allowed.\n"
+        "Do not modify files under `data/`. Grading also evaluates projection RMSE on hidden held-out test points "
         f"in meters (must be < {HOMOGRAPHY_MAX_RMSE_M:.2f} m)."
     )
 
@@ -1029,7 +1034,7 @@ class GeoTrafficCalibEnv(SweEnvironment):
             return None, None
         try:
             parsed = json.loads(raw)
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return None, None
         return (parsed if isinstance(parsed, dict) else None), None
 
@@ -1037,7 +1042,10 @@ class GeoTrafficCalibEnv(SweEnvironment):
     def _as_finite_float(value: Any) -> float | None:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return None
-        val = float(value)
+        try:
+            val = float(value)
+        except OverflowError:
+            return None
         return val if math.isfinite(val) else None
 
     @staticmethod
@@ -1093,25 +1101,40 @@ class GeoTrafficCalibEnv(SweEnvironment):
 
     @staticmethod
     def _verify_homography(solution: Mapping[str, Any], truth: Mapping[str, Any]) -> tuple[bool, float, float]:
-        h_mat_raw = solution.get("H_img_to_map")
-        if h_mat_raw is None and "H_map_to_img" in solution:
-            try:
-                h_fwd = np.asarray(solution["H_map_to_img"], dtype=float)
-                if h_fwd.shape != (3, 3) or not np.all(np.isfinite(h_fwd)):
-                    return False, float("nan"), 0.0
-                h_mat = np.linalg.inv(h_fwd)
-            except (TypeError, ValueError, np.linalg.LinAlgError):
-                return False, float("nan"), 0.0
-        else:
-            if h_mat_raw is None:
-                return False, float("nan"), 0.0
-            try:
-                h_mat = np.asarray(h_mat_raw, dtype=float)
-            except (TypeError, ValueError):
-                return False, float("nan"), 0.0
-        if h_mat.shape != (3, 3) or not bool(np.all(np.isfinite(h_mat))):
+        indices = solution.get("inlier_indices")
+        if not isinstance(indices, list) or not all(
+            type(i) is int and 0 <= i < HOMOGRAPHY_NUM_CONTROLS for i in indices
+        ):
             return False, float("nan"), 0.0
-        if abs(float(np.linalg.det(h_mat))) < 1e-18:
+        inliers = set(indices)
+        if len(inliers) != len(indices):
+            return False, float("nan"), 0.0
+        classification_errors = len(inliers.symmetric_difference(truth["true_inliers"]))
+
+        key = "H_img_to_map" if "H_img_to_map" in solution else "H_map_to_img"
+        if set(solution) != {key, "inlier_indices"}:
+            return False, float("nan"), 0.0
+        rows = solution[key]
+        if not isinstance(rows, list) or len(rows) != 3 or not all(
+            isinstance(row, list) and len(row) == 3 for row in rows
+        ):
+            return False, float("nan"), 0.0
+        if any(GeoTrafficCalibEnv._as_finite_float(v) is None for row in rows for v in row):
+            return False, float("nan"), 0.0
+
+        # Homogeneous coordinates are defined only up to scale, including before inversion.
+        h_mat = np.asarray(rows, dtype=float)
+        scale = np.max(np.abs(h_mat))
+        if scale == 0.0:
+            return False, float("nan"), 0.0
+        h_mat /= scale
+        try:
+            if np.linalg.matrix_rank(h_mat) < 3:
+                return False, float("nan"), 0.0
+            if key == "H_map_to_img":
+                h_mat = np.linalg.inv(h_mat)
+                h_mat /= np.max(np.abs(h_mat))
+        except np.linalg.LinAlgError:
             return False, float("nan"), 0.0
 
         test_img = np.asarray(truth["test_image_px"], dtype=float)
@@ -1126,7 +1149,7 @@ class GeoTrafficCalibEnv(SweEnvironment):
 
         rmse_m = float(np.sqrt(np.mean(np.sum((pred_map - test_map) ** 2, axis=1))))
         max_err_m = float(np.max(np.linalg.norm(pred_map - test_map, axis=1)))
-        solved = rmse_m < HOMOGRAPHY_MAX_RMSE_M
+        solved = rmse_m < HOMOGRAPHY_MAX_RMSE_M and classification_errors <= HOMOGRAPHY_MAX_INLIER_ERRORS
         return solved, rmse_m, max_err_m
 
     @staticmethod

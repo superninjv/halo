@@ -958,7 +958,7 @@ class MTPForwardOutput:
 class Inkling2DSparkDraftModel(nn.Module):
     """Exact 54-tensor Inkling-2-Mini DSpark/DFlare MTP drafter (`mtp.safetensors`).
 
-    Every persistent entry in `state_dict()` matches `/mnt/nvme-corpus/models/Inkling-2-Mini/mtp.safetensors`
+    Every persistent entry in `state_dict()` matches the checkpoint's `mtp.safetensors`
     1-to-1 with zero missing or unexpected keys. RoPE `inv_freq` is registered with `persistent=False`
     and pinned in FP32 across dtype casts.
     """

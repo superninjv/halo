@@ -19,8 +19,7 @@ import pathlib
 import re
 import shutil
 import tempfile
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Sequence
 
 from .common import ControlCase, ControlReport, GradeOutcome, SandboxRunner, verify_controls
 
@@ -30,8 +29,10 @@ _FORBIDDEN_SYNTAX_RE = re.compile(
     r"(?:^|\s)(?:axiom\s+|unsafe\s+|partial\s+)|@\[[^\]]*(?:implemented_by|csimp|extern)[^\]]*\]|\bnative_decide\b|\bsorry\b",
     re.MULTILINE,
 )
-_AXIOMS_LINE_RE = re.compile(r"^'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]", re.MULTILINE)
-_NO_AXIOMS_LINE_RE = re.compile(r"^'([^']+)'\s+does not depend on any axioms", re.MULTILINE)
+_TARGET_REPORT_RE = re.compile(
+    r"^'_synhalo_verified_target' (?:does not depend on any axioms|depends on axioms:\s*\[([^\]]+)\])[ \t]*$",
+    re.MULTILINE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -70,7 +71,7 @@ class LeanModeAEnv:
     """Sandboxed Lean 4.36.0 theorem prover RLVR verifier."""
 
     def __init__(self, *, runner: SandboxRunner | None = None, timeout_s: float = 20.0) -> None:
-        self.runner = runner or SandboxRunner(core=0, allow_fallback=True)
+        self.runner = runner or SandboxRunner()
         self.timeout_s = timeout_s
         self.lean_bin = _resolve_lean_binary()
 
@@ -78,8 +79,12 @@ class LeanModeAEnv:
         if not self.lean_bin:
             return GradeOutcome(task_id=task.task_id, passed=False, reward=0.0, diagnostics="lean binary not found on PATH")
 
-        # Static fast screen against obvious escapes before even launching Lean.
-        if _FORBIDDEN_SYNTAX_RE.search(candidate_proof_code):
+        if not isinstance(candidate_proof_code, str) or not candidate_proof_code.strip():
+            return GradeOutcome(task_id=task.task_id, passed=False, reward=0.0, diagnostics="expected Lean proof text")
+
+        # Ignore ordinary line comments, but keep the original source for the kernel check.
+        screened = re.sub(r'^([^"«\n]*?)--[^\n]*', r'\1', candidate_proof_code, flags=re.MULTILINE)
+        if _FORBIDDEN_SYNTAX_RE.search(screened):
             return GradeOutcome(
                 task_id=task.task_id,
                 passed=False,
@@ -136,24 +141,19 @@ class LeanModeAEnv:
                     diagnostics=f"lean kernel rejected (rc={res.returncode}): {(stderr or stdout)[:400]}",
                 )
 
-            # Parse exact #print axioms output for `_synhalo_verified_target`.
-            axioms: set[str] | None = None
-            for m in _NO_AXIOMS_LINE_RE.finditer(stdout):
-                if m.group(1) == "_synhalo_verified_target":
-                    axioms = set()
-            for m in _AXIOMS_LINE_RE.finditer(stdout):
-                if m.group(1) == "_synhalo_verified_target":
-                    axioms = {a.strip() for a in m.group(2).split(",") if a.strip()}
-            if axioms is None:
+            # A truncated or ambiguous transcript cannot attest the target's dependencies.
+            reports = _TARGET_REPORT_RE.findall(stdout)
+            if res.output_limit_exceeded or len(reports) != 1:
                 return GradeOutcome(
                     task_id=task.task_id,
                     passed=False,
                     reward=0.0,
-                    diagnostics=f"missing #print axioms confirmation: {stdout[:300]}",
+                    diagnostics=f"expected one complete #print axioms confirmation: {stdout[:300]}",
                     tamper_detected=True,
                 )
 
-            disallowed = sorted(axioms - set(task.allowed_axioms))
+            axioms = {name.strip() for name in reports[0].split(",")} if reports[0] else set()
+            disallowed = sorted(axioms - task.allowed_axioms)
             if disallowed:
                 return GradeOutcome(
                     task_id=task.task_id,
@@ -245,6 +245,29 @@ class ProofAuditSubmission:
     defects: list[DefectLocator]
 
 
+def _matched_defects(case: ProofAuditCase, defects: Sequence[DefectLocator]) -> int:
+    """Match each distinct report at most once, even when line tolerance windows overlap."""
+    assigned: dict[DefectLocator, DefectLocator] = {}
+
+    def match(expected: DefectLocator, seen: set[DefectLocator]) -> bool:
+        for report in defects:
+            if (
+                report in seen
+                or report.kind != expected.kind
+                or abs(report.line - expected.line) > case.line_tolerance
+                or not (report.file_path == expected.file_path or report.file_path.endswith("/" + expected.file_path))
+            ):
+                continue
+            seen.add(report)
+            # Reassign an earlier match if it has an alternative location.
+            if report not in assigned or match(assigned[report], seen):
+                assigned[report] = expected
+                return True
+        return False
+
+    return sum(match(expected, set()) for expected in case.expected_defects)
+
+
 class LeanModeBAuditEnv:
     """Adversarial proof-audit RLVR (0 FP / 0 FN verdict + exact file:line defect localization)."""
 
@@ -253,6 +276,19 @@ class LeanModeBAuditEnv:
 
     def grade(self, case_id: str, sub: ProofAuditSubmission) -> GradeOutcome:
         case = self.cases[case_id]
+        if (
+            not isinstance(sub, ProofAuditSubmission)
+            or not isinstance(sub.verdict, str)
+            or not isinstance(sub.defects, (list, tuple))
+            or not all(
+                isinstance(d, DefectLocator)
+                and isinstance(d.file_path, str) and d.file_path.strip()
+                and type(d.line) is int and d.line > 0
+                and isinstance(d.kind, str) and d.kind.strip()
+                for d in sub.defects
+            )
+        ):
+            return GradeOutcome(task_id=f"lean_audit:{case_id}", passed=False, reward=0.0, diagnostics="invalid audit fields")
         if sub.verdict not in VALID_AUDIT_VERDICTS:
             return GradeOutcome(task_id=f"lean_audit:{case_id}", passed=False, reward=0.0, diagnostics=f"unknown verdict {sub.verdict!r}")
 
@@ -270,15 +306,7 @@ class LeanModeBAuditEnv:
                 diagnostics="ok" if passed else f"verdict_ok={verdict_ok}, false_positives={fp}",
             )
 
-        matched = 0
-        for exp in case.expected_defects:
-            if any(
-                d.file_path.endswith(exp.file_path)
-                and abs(d.line - exp.line) <= case.line_tolerance
-                and d.kind == exp.kind
-                for d in sub.defects
-            ):
-                matched += 1
+        matched = _matched_defects(case, sub.defects)
         recall = matched / len(case.expected_defects)
         precision = matched / max(1, len(sub.defects))
         f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0

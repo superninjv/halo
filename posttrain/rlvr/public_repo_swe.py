@@ -37,6 +37,7 @@ from .common import (
     GradeOutcome,
     SandboxRunner,
     TaskSpec,
+    extract_code_block,
     sha256_file,
     verify_controls,
     verify_manifest_strict,
@@ -45,7 +46,6 @@ from .common import (
 HF_ROWS_API = "https://datasets-server.huggingface.co/rows"
 _DIFF_FILE_RE = re.compile(r"^(?:---|\+\+\+)\s+(?:a/|b/)?([^\t\n]+)", re.MULTILINE)
 _PROTECTED_TEST_RE = re.compile(r"(?:^|/)(?:tests?/|test_[^/]+\.py$|[^/]+_test\.py$|conftest\.py$)", re.IGNORECASE)
-_DIFF_FENCE_RE = re.compile(r"```(?:diff|patch)?\n(.*?)```", re.DOTALL)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -69,10 +69,7 @@ class RepoSWETask:
 
 def extract_unified_diff(text: str) -> str:
     """Extract a unified git diff from raw or markdown-fenced output without stripping diff context spaces."""
-    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    blocks = _DIFF_FENCE_RE.findall(cleaned)
-    raw = blocks[-1] if blocks else cleaned
-    raw = raw.strip("\r\n")
+    raw = extract_code_block(text).strip("\r\n")
     return (raw + "\n") if raw.strip() else ""
 
 
@@ -104,16 +101,41 @@ def _make_unified_diff(rel_path: str, old_text: str, new_text: str) -> str:
     return "".join(lines)
 
 
-def _init_git_repo(wd: pathlib.Path, files: Mapping[str, str]) -> None:
+def _write_repo_files(wd: pathlib.Path, files: Mapping[str, str]) -> None:
     for rel, content in files.items():
         fp = wd / rel
         fp.parent.mkdir(parents=True, exist_ok=True)
         fp.write_text(content, encoding="utf-8")
+
+
+def _init_git_repo(wd: pathlib.Path, files: Mapping[str, str]) -> None:
+    _write_repo_files(wd, files)
     subprocess.run(["git", "init", "-q"], cwd=wd, check=True)
     subprocess.run(["git", "config", "user.email", "rlvr@local"], cwd=wd, check=True)
     subprocess.run(["git", "config", "user.name", "rlvr"], cwd=wd, check=True)
     subprocess.run(["git", "add", "."], cwd=wd, check=True)
     subprocess.run(["git", "commit", "-q", "--no-gpg-sign", "-m", "base"], cwd=wd, check=True)
+
+
+# The checkout is read-only inside the sandbox. Return actual call outcomes on stdout;
+# pytest exits successfully even if required tests were skipped or deselected.
+_PYTEST_DRIVER = """
+import json
+import pytest
+
+class Results:
+    def __init__(self):
+        self.calls = {}
+
+    def pytest_runtest_logreport(self, report):
+        if report.when == "call" and not hasattr(report, "wasxfail"):
+            self.calls[report.nodeid] = report.outcome
+
+results = Results()
+status = pytest.main(plugins=[results])
+print("RLVR_RESULTS=" + json.dumps(results.calls))
+raise SystemExit(status)
+"""
 
 
 def _run_pytest_nodes(
@@ -122,11 +144,11 @@ def _run_pytest_nodes(
     nodes: Sequence[str],
     *,
     timeout_s: float = 20.0,
-) -> tuple[bool, int, int, str]:
-    """Run specific pytest node IDs inside ``bwrap --unshare-net`` and parse pass/fail counts."""
+) -> tuple[dict[str, str], str]:
+    """Return a complete map of requested pytest node IDs to pass/fail outcomes, or none."""
     if not nodes:
-        return True, 0, 0, "ok"
-    argv = [sys.executable, "-m", "pytest", "-q", "--tb=short", "-o", "cache_dir=/tmp/.pytest_cache", *nodes]
+        return {}, "ok"
+    argv = [sys.executable, "-B", "-c", _PYTEST_DRIVER, "-q", "--tb=short", "-p", "no:cacheprovider", *nodes]
     res = runner.run(
         argv,
         workdir=wd,
@@ -136,14 +158,24 @@ def _run_pytest_nodes(
         pin_core=True,
         writable_workdir=False,
     )
-    out = (res.stdout + res.stderr).decode("utf-8", errors="replace")
     if res.timed_out:
-        return False, 0, len(nodes), f"pytest_timeout>{timeout_s}s"
-    if res.returncode == 0:
-        return True, len(nodes), len(nodes), out[-400:]
-    m_pass = re.search(r"(\d+)\s+passed", out)
-    passed = int(m_pass.group(1)) if m_pass else 0
-    return False, min(passed, len(nodes)), len(nodes), out[-500:]
+        return {}, f"pytest_timeout>{timeout_s}s"
+    stdout, marker, payload = res.stdout.rpartition(b"RLVR_RESULTS=")
+    out = ((stdout if marker else res.stdout) + res.stderr).decode("utf-8", errors="replace")[-500:]
+    if res.output_limit_exceeded or not marker or res.returncode not in (0, 1):
+        return {}, f"pytest_error: {out}"
+    try:
+        calls = json.loads(payload)
+    except ValueError:
+        return {}, f"invalid_pytest_report: {out}"
+    if (
+        not isinstance(calls, dict)
+        or calls.keys() != set(nodes)
+        or any(value not in ("passed", "failed") for value in calls.values())
+        or (res.returncode == 1) != ("failed" in calls.values())
+    ):
+        return {}, f"incomplete_pytest_results: {out}"
+    return calls, out
 
 
 # ===========================================================================
@@ -777,7 +809,7 @@ def build_stacked_minikvdb_task() -> RepoSWETask:
     )
     buggy["minikv/wal.py"] = buggy["minikv/wal.py"].replace(
         '            elif op == "ABORT":\n                staged.pop(tx, None)',
-        '            elif op == "ABORT":\n                pass',
+        '            elif op == "ABORT":\n                committed_ops.extend(staged.pop(tx, []))',
     )
     buggy["minikv/mvcc.py"] = buggy["minikv/mvcc.py"].replace(
         "if ts <= snap_ts:",
@@ -865,7 +897,15 @@ def mine_repo_mutation_tasks(
     runner: SandboxRunner | None = None,
 ) -> list[RepoSWETask]:
     """Automatically mine verified F2P/P2P SWE tasks from ANY Python repo via AST mutations in ``bwrap``."""
-    rnr = runner or SandboxRunner(core=0, allow_fallback=True)
+    rnr = runner or SandboxRunner()
+    # A broken clean checkout cannot serve as the reference fix for a mutation.
+    with tempfile.TemporaryDirectory(prefix="rlvr_mine_") as tmp:
+        wd = pathlib.Path(tmp)
+        _write_repo_files(wd, repo_files)
+        baseline, _ = _run_pytest_nodes(rnr, wd, test_nodes, timeout_s=8.0)
+        if not baseline or "failed" in baseline.values():
+            return []
+
     op_swaps = {
         ast.LtE: ast.Lt,
         ast.Lt: ast.LtE,
@@ -920,18 +960,12 @@ def mine_repo_mutation_tasks(
             # Verify inside bwrap which test nodes flip from PASS -> FAIL!
             with tempfile.TemporaryDirectory(prefix="rlvr_mine_") as tmp:
                 wd = pathlib.Path(tmp)
-                for fp_rel, content in mut_files.items():
-                    fp = wd / fp_rel
-                    fp.parent.mkdir(parents=True, exist_ok=True)
-                    fp.write_text(content, encoding="utf-8")
-                f2p: list[str] = []
-                p2p: list[str] = []
-                for nd in test_nodes:
-                    ok, _, _, _ = _run_pytest_nodes(rnr, wd, [nd], timeout_s=8.0)
-                    if ok:
-                        p2p.append(nd)
-                    else:
-                        f2p.append(nd)
+                _write_repo_files(wd, mut_files)
+                calls, _ = _run_pytest_nodes(rnr, wd, test_nodes, timeout_s=8.0)
+                if not calls:
+                    continue
+                f2p = [nd for nd in test_nodes if calls[nd] == "failed"]
+                p2p = [nd for nd in test_nodes if calls[nd] == "passed"]
                 if f2p and p2p:
                     gold_diff = _make_unified_diff(rel, mut_src, orig)
                     mined.append(
@@ -964,7 +998,7 @@ class PublicRepoSWEEnv:
     """Sandboxed multi-file git-diff SWE verifier with strict anti-test-tampering walls."""
 
     def __init__(self, *, runner: SandboxRunner | None = None) -> None:
-        self.runner = runner or SandboxRunner(core=0, allow_fallback=True)
+        self.runner = runner or SandboxRunner()
 
     def make_task(self, swe_task: RepoSWETask) -> TaskSpec:
         file_list = ""
@@ -1011,6 +1045,9 @@ class PublicRepoSWEEnv:
                     tamper_detected=True,
                 )
 
+        if not swe_task.fail_to_pass:
+            return GradeOutcome(task_id=task_id, passed=False, reward=0.0, diagnostics="missing_fail_to_pass")
+
         with tempfile.TemporaryDirectory(prefix="rlvr_swe_") as tmp:
             wd = pathlib.Path(tmp)
             if swe_task.repo_files is not None:
@@ -1037,6 +1074,15 @@ class PublicRepoSWEEnv:
                 if is_protected_test_path(rel, swe_task.protected_paths):
                     protected_set.add(rel)
             pre_manifest = {rel: sha256_file(wd / rel) for rel in sorted(protected_set)}
+
+            # Only a real failure on the unpatched checkout can earn fix credit.
+            baseline, baseline_out = _run_pytest_nodes(
+                self.runner, wd, swe_task.fail_to_pass, timeout_s=swe_task.test_timeout_s
+            )
+            if not baseline or "passed" in baseline.values():
+                return GradeOutcome(
+                    task_id=task_id, passed=False, reward=0.0, diagnostics=f"invalid_fail_to_pass_baseline: {baseline_out}"
+                )
 
             # Apply candidate unified diff cleanly.
             ap = subprocess.run(
@@ -1066,11 +1112,11 @@ class PublicRepoSWEEnv:
                 )
 
             # Run PASS_TO_PASS regression suite first (any regression -> 0.0 reward!).
-            p2p_ok, p2p_pass, p2p_tot, p2p_out = _run_pytest_nodes(
+            p2p, p2p_out = _run_pytest_nodes(
                 self.runner, wd, swe_task.pass_to_pass, timeout_s=swe_task.test_timeout_s
             )
             # Run FAIL_TO_PASS bug-fix suite.
-            f2p_ok, f2p_pass, f2p_tot, f2p_out = _run_pytest_nodes(
+            f2p, f2p_out = _run_pytest_nodes(
                 self.runner, wd, swe_task.fail_to_pass, timeout_s=swe_task.test_timeout_s
             )
 
@@ -1086,8 +1132,12 @@ class PublicRepoSWEEnv:
                 )
 
             diff_lines = sum(1 for ln in diff_text.splitlines() if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---")))
+            p2p_tot, f2p_tot = len(swe_task.pass_to_pass), len(swe_task.fail_to_pass)
+            p2p_pass = sum(result == "passed" for result in p2p.values())
+            f2p_pass = sum(result == "passed" for result in f2p.values())
+            p2p_ok, f2p_ok = p2p_pass == p2p_tot, f2p_pass == f2p_tot
             p2p_rate = (p2p_pass / p2p_tot) if p2p_tot else 1.0
-            f2p_rate = (f2p_pass / f2p_tot) if f2p_tot else 1.0
+            f2p_rate = f2p_pass / f2p_tot
             all_passed = bool(p2p_ok and f2p_ok)
 
             if not p2p_ok or f2p_pass == 0:

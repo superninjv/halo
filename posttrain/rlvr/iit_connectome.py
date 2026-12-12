@@ -20,14 +20,11 @@ import itertools
 import json
 import math
 import pathlib
-import random
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Sequence
 
 import torch
 
 from .common import ControlCase, ControlReport, GradeOutcome, verify_controls
-
 
 # ---------------------------------------------------------------------------
 # 1. Exact Discrete Integrated Information (IIT Phi & MIP)
@@ -113,7 +110,10 @@ def _partitioned_effect_dist(
     return out
 
 
-def compute_exact_discrete_phi(net: DiscreteNetworkSpec) -> tuple[float, tuple[tuple[int, ...], tuple[int, ...]]]:
+_MIP_TIE_TOL = 1e-12
+
+
+def _minimum_partition(net: DiscreteNetworkSpec) -> tuple[float, tuple[tuple[int, ...], tuple[int, ...]]]:
     """Exact Minimum Information Partition (MIP) and effect-side integrated information Phi (TV / L1/2 distance).
 
     For a disconnected / modular system where A and B do not interact, Phi == 0.0 exactly.
@@ -137,10 +137,16 @@ def compute_exact_discrete_phi(net: DiscreteNetworkSpec) -> tuple[float, tuple[t
             cut_dist = _partitioned_effect_dist(net.node_probs, net.current_state, part_a, part_b)
             # Total variation distance 0.5 * L1(whole, cut_dist) in [0, 1].
             tv = 0.5 * sum(abs(p - q) for p, q in zip(whole, cut_dist, strict=True))
-            if tv < best_phi - 1e-12:
+            if tv < best_phi - _MIP_TIE_TOL:
                 best_phi = tv
                 best_mip = (part_a, part_b)
-    return round(best_phi, 8), best_mip
+    return best_phi, best_mip
+
+
+def compute_exact_discrete_phi(net: DiscreteNetworkSpec) -> tuple[float, tuple[tuple[int, ...], tuple[int, ...]]]:
+    """Return the eight-decimal Phi and a minimizing bipartition."""
+    phi, mip = _minimum_partition(net)
+    return round(phi, 8), mip
 
 
 def make_canonical_iit_networks() -> dict[str, DiscreteNetworkSpec]:
@@ -172,26 +178,38 @@ class IITSubmission:
     mip: tuple[tuple[int, ...], tuple[int, ...]]
 
 
+def _is_finite_number(value: object) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 class IITPhiEnv:
     """Exact discrete IIT Phi & MIP RLVR verifier."""
 
     def __init__(self, network: DiscreteNetworkSpec, *, tol: float = 1e-4) -> None:
         self.network = network
         self.tol = tol
-        self.true_phi, self.true_mip = compute_exact_discrete_phi(network)
+        self._min_tv, self.true_mip = _minimum_partition(network)
+        self.true_phi = round(self._min_tv, 8)
 
     def grade(self, sub: IITSubmission) -> GradeOutcome:
-        if not math.isfinite(sub.phi):
-            return GradeOutcome(task_id=f"iit:{self.network.name}", passed=False, reward=0.0, diagnostics="non-finite phi")
-        # Canonicalize bipartition sets to compare regardless of ordering.
-        cand_parts = {frozenset(sub.mip[0]), frozenset(sub.mip[1])}
-        all_nodes = frozenset(range(self.network.n_nodes))
+        task_id = f"iit:{self.network.name}"
+        if not isinstance(sub, IITSubmission) or not _is_finite_number(sub.phi) or not 0 <= sub.phi <= 1:
+            return GradeOutcome(task_id=task_id, passed=False, reward=0.0, diagnostics="expected numeric phi in [0, 1]")
+        n = self.network.n_nodes
         if (
-            len(cand_parts) != 2
-            or frozenset().union(*cand_parts) != all_nodes
-            or sum(len(p) for p in cand_parts) != self.network.n_nodes
+            not isinstance(sub.mip, (list, tuple))
+            or len(sub.mip) != 2
+            or not all(isinstance(part, (list, tuple)) and part for part in sub.mip)
+            or sum(map(len, sub.mip)) != n
+            or not all(type(node) is int for part in sub.mip for node in part)
+            or sorted(itertools.chain.from_iterable(sub.mip)) != list(range(n))
         ):
-            return GradeOutcome(task_id=f"iit:{self.network.name}", passed=False, reward=0.0, diagnostics="invalid bipartition")
+            return GradeOutcome(task_id=task_id, passed=False, reward=0.0, diagnostics="invalid bipartition")
 
         # Verify that the candidate's MIP actually achieves true_phi (handles ties cleanly!).
         a = tuple(sorted(sub.mip[0]))
@@ -201,10 +219,11 @@ class IITPhiEnv:
         cand_mip_tv = 0.5 * sum(abs(p - q) for p, q in zip(whole, cut_dist, strict=True))
 
         phi_err = abs(sub.phi - self.true_phi)
-        mip_err = abs(cand_mip_tv - self.true_phi)
-        passed = phi_err <= self.tol and mip_err <= self.tol
+        # Answer rounding tolerance must not turn a near-minimum cut into a MIP.
+        mip_err = abs(cand_mip_tv - self._min_tv)
+        passed = phi_err <= self.tol and mip_err <= _MIP_TIE_TOL
         return GradeOutcome(
-            task_id=f"iit:{self.network.name}",
+            task_id=task_id,
             passed=passed,
             reward=1.0 if passed else 0.0,
             metrics={
@@ -214,7 +233,7 @@ class IITPhiEnv:
                 "cand_mip_tv": round(cand_mip_tv, 8),
                 "true_mip": self.true_mip,
             },
-            diagnostics="ok" if passed else f"phi_err={phi_err:.5f}, mip_err={mip_err:.5f}",
+            diagnostics="ok" if passed else f"phi_err={phi_err:.5g}, mip_err={mip_err:.5g}",
         )
 
     def run_planted_controls(self) -> ControlReport:
@@ -340,7 +359,13 @@ class FlyConnectomeEnv:
         self.target_side = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.long)
 
     def grade(self, synaptic_weights: torch.Tensor) -> GradeOutcome:
-        w = torch.as_tensor(synaptic_weights, dtype=torch.float32)
+        try:
+            w = torch.as_tensor(synaptic_weights)
+        except (TypeError, ValueError, RuntimeError, OverflowError):
+            return GradeOutcome(task_id=f"connectome:{self.graph.name}", passed=False, reward=0.0, diagnostics="invalid weights")
+        if w.is_complex() or w.dtype == torch.bool or w.layout != torch.strided or w.device.type != "cpu":
+            return GradeOutcome(task_id=f"connectome:{self.graph.name}", passed=False, reward=0.0, diagnostics="expected real CPU weights")
+        w = w.to(dtype=torch.float32)
         n = self.graph.n_neurons
         if tuple(w.shape) != (n, n) or not torch.isfinite(w).all():
             return GradeOutcome(task_id=f"connectome:{self.graph.name}", passed=False, reward=0.0, diagnostics="bad weight shape/NaN")
@@ -488,13 +513,23 @@ class ComparativePaperAuditEnv:
 
     def grade(self, item_id: str, sub: PaperAuditSubmission) -> GradeOutcome:
         item = self.items[item_id]
+        if (
+            not isinstance(sub, PaperAuditSubmission)
+            or not isinstance(sub.computed_numbers, dict)
+            or sub.computed_numbers.keys() - item.expected_numbers.keys()
+            or not all(_is_finite_number(v) for v in sub.computed_numbers.values())
+            or not isinstance(sub.identified_controls, (list, tuple))
+            or not all(isinstance(c, str) for c in sub.identified_controls)
+            or not isinstance(sub.cited_source, str)
+        ):
+            return GradeOutcome(task_id=f"paper_audit:{item_id}", passed=False, reward=0.0, diagnostics="invalid audit fields")
         # 1. Quantitative recalculation score.
         n_num = len(item.expected_numbers)
         num_ok = 0
         num_errs: list[str] = []
         for k, exp in item.expected_numbers.items():
             got = sub.computed_numbers.get(k)
-            if got is None or not math.isfinite(got):
+            if got is None:
                 num_errs.append(f"missing {k}")
                 continue
             allowed = max(1e-6, item.rel_tol * abs(exp))

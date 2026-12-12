@@ -86,6 +86,8 @@ PIT_ORACLE_MAX_ABS_ERR = 1e-5
 LEAKAGE_PERTURB_TOL = 1e-9
 FORECAST_MAX_SKILL_RATIO = 0.45
 ABLATION_DELTA_MAX_ABS_ERR = 2e-3
+ABLATION_DISTRACTOR_CORR = 0.4
+ABLATION_MAX_DRAWS = 32  # Bound retries if a future model no longer yields separable panels.
 
 _SHADOW_MODULE_NAMES: frozenset[str] = frozenset(sys.stdlib_module_names) | frozenset(
     {"sitecustomize", "usercustomize", "conftest", "numpy", "scipy", "mpmath"}
@@ -704,6 +706,14 @@ def _compute_mean_ablation_deltas(x: np.ndarray, y: np.ndarray, weights: Mapping
 
 def _generate_ablation_task(task_idx: int, seed: int) -> dict[str, Any]:
     rng = np.random.default_rng(seed)
+    for _ in range(ABLATION_MAX_DRAWS):
+        task = _sample_ablation_task(task_idx, rng)
+        if task is not None:
+            return task
+    raise RuntimeError(f"Could not generate separable TSFM ablation panels for seed={seed}")
+
+
+def _sample_ablation_task(task_idx: int, rng: np.random.Generator) -> dict[str, Any] | None:
     n_features = 8
     seq_len = 10
     d_model = 4
@@ -764,6 +774,16 @@ def _generate_ablation_task(task_idx: int, seed: int) -> dict[str, Any]:
 
     x_pub, y_pub = _sample_panel(220)
     x_hid, y_hid = _sample_panel(180)
+    # Attention can cancel the skip signal used to build the distractors. Check the
+    # advertised split against the actual rounded observations on both panels.
+    for x, y in ((x_pub, y_pub), (x_hid, y_hid)):
+        corr = np.abs(np.corrcoef(x[:, -1, :].T, y)[-1, :-1])
+        if not (
+            np.all(corr[spurious_idx] > ABLATION_DISTRACTOR_CORR)
+            and np.all(corr[noise_idx] <= ABLATION_DISTRACTOR_CORR)
+        ):
+            return None
+
     pub_deltas = _compute_mean_ablation_deltas(x_pub, y_pub, weights)
     hid_deltas = _compute_mean_ablation_deltas(x_hid, y_hid, weights)
 
@@ -792,7 +812,7 @@ def _generate_ablation_task(task_idx: int, seed: int) -> dict[str, Any]:
         "and compute `ablation_delta_mse[f_j] = MSE(model.forward(X_int), y) - MSE(model.forward(X), y)`.\n"
         "- Combine causal intervention deltas with observational correlation (`|corr(X[:, -1, j], y)|`) to "
         "distinguish true causal drivers (large intervention delta) from spurious collinear distractors "
-        "(high correlation `|r| > 0.4` but near-zero intervention delta) and noise features.\n\n"
+        f"(high correlation `|r| > {ABLATION_DISTRACTOR_CORR:g}` but near-zero intervention delta) and noise features.\n\n"
         "Save your reproducible Python script to `solve.py`, run it so it reads `data/model_weights.json` "
         "and `data/eval_panel.json` and writes `solution.json` with exact keys:\n"
         '`{"true_causal_drivers": [...], "spurious_collinear_distractors": [...], '
@@ -1069,6 +1089,9 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="tsfm_regime_") as cand_dir:
         with open(os.path.join(cand_dir, "forecaster.py"), "w", encoding="utf-8") as fh:
             fh.write(forecaster_src)
+        os.mkdir(os.path.join(cand_dir, "data"))
+        with open(os.path.join(cand_dir, "data", "train_series.csv"), "w", encoding="utf-8") as fh:
+            fh.write(req["train_csv"])
 
         r_fd, w_fd = os.pipe()
         os.set_inheritable(w_fd, True)
@@ -1294,6 +1317,17 @@ def _index_pit_rows_strict(rows: Any) -> dict[tuple[str, int], tuple[float, floa
             return None
         indexed[key] = (v0, v1, v2)
     return indexed
+
+
+def _pit_max_abs_err(
+    actual: Mapping[tuple[str, int], tuple[float, float, float]],
+    expected: Mapping[tuple[str, int], tuple[float, float, float]],
+) -> float:
+    """Compare indexed PiT features after the caller has verified key coverage."""
+    return max(
+        (abs(a - b) for key, values in expected.items() for a, b in zip(actual[key], values, strict=True)),
+        default=0.0,
+    )
 
 
 def _validate_ablation_solution(
@@ -1692,11 +1726,7 @@ class TsfmPointInTimeEnv(SweEnvironment):
         if idx_full is None or set(idx_full.keys()) != set(idx_oracle.keys()):
             return False, False, float("nan"), float("nan"), None
 
-        oracle_max_err = 0.0
-        for key, o_vals in idx_oracle.items():
-            p_vals = idx_full[key]
-            err = max(abs(a - b) for a, b in zip(p_vals, o_vals, strict=True))
-            oracle_max_err = max(oracle_max_err, err)
+        oracle_max_err = _pit_max_abs_err(idx_full, idx_oracle)
 
         perturb_delta = 0.0
         for c_idx, cut in enumerate(cutoffs):
@@ -1710,6 +1740,14 @@ class TsfmPointInTimeEnv(SweEnvironment):
                 or set(idx_pert.keys()) != set(idx_oracle.keys())
             ):
                 return False, True, oracle_max_err, float("inf"), None
+
+            # Only the prefix must be invariant. After the cut, features must follow the changed inputs.
+            pert_panel = panels[f"pert_{c_idx}"]
+            pert_rows = _oracle_pit_features(pert_panel["market"], pert_panel["fundamentals"], z_window=z_window)
+            idx_pert_oracle = _index_pit_rows_strict(pert_rows)
+            if idx_pert_oracle is None:
+                return False, False, float("nan"), float("nan"), "host oracle indexing error"
+            oracle_max_err = max(oracle_max_err, _pit_max_abs_err(idx_pert, idx_pert_oracle))
 
             for key in expected_prefix_keys:
                 full_v = idx_full[key]
@@ -1738,6 +1776,7 @@ class TsfmPointInTimeEnv(SweEnvironment):
     def _verify_regime_forecast(
         self,
         session: SandboxSession,
+        spec: Mapping[str, Any],
         truth: Mapping[str, Any],
     ) -> tuple[bool, bool, float, float, str | None]:
         """Return ``(passed, leakage_detected, skill_ratio, perturb_delta, infra_error)``."""
@@ -1761,6 +1800,7 @@ class TsfmPointInTimeEnv(SweEnvironment):
             _REGIME_SUPERVISOR_SCRIPT,
             {
                 "forecaster_src": forecaster_src,
+                "train_csv": spec["protected_files"]["data/train_series.csv"],
                 "full_rows": full_rows,
                 "eval_start_idx": eval_start,
                 "probe_cutoffs": probe_cutoffs,
@@ -1987,7 +2027,7 @@ class TsfmPointInTimeEnv(SweEnvironment):
         if subtask == "pit_lookahead_audit":
             passed, leakage, primary_metric, aux_metric, v_err = self._verify_pit_audit(session, truth)
         elif subtask == "regime_causal_forecast":
-            passed, leakage, primary_metric, aux_metric, v_err = self._verify_regime_forecast(session, truth)
+            passed, leakage, primary_metric, aux_metric, v_err = self._verify_regime_forecast(session, spec, truth)
         else:
             passed, leakage, primary_metric, aux_metric, v_err = self._verify_ablation(session, spec, truth)
 

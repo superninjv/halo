@@ -27,6 +27,19 @@ import torch.nn.functional as F
 from transformers import StoppingCriteria, StoppingCriteriaList
 
 from .common import GradeOutcome
+from .halo_adapter import extract_code_block
+
+
+def _decode_rollout(tokenizer: Any, ids: list[int]) -> tuple[str, bool]:
+    """Keep turn boundaries until grading, but hide ordinary tokenizers' special tokens as before."""
+    raw = tokenizer.decode(ids, skip_special_tokens=False)
+    if "<|content_" in raw or raw.lstrip().startswith("<|message_"):
+        return raw, True
+    if "<think>" in raw.lower():
+        if ids and ids[-1] == tokenizer.eos_token_id:
+            raw = tokenizer.decode(ids[:-1], skip_special_tokens=False)
+        return raw, True
+    return tokenizer.decode(ids, skip_special_tokens=True), False
 
 
 class _StopOnAllStrings(StoppingCriteria):
@@ -44,7 +57,7 @@ class _StopOnAllStrings(StoppingCriteria):
         if self.step % self.check_every != 0:
             return False
         for row in input_ids:
-            txt = self.tokenizer.decode(row[self.prompt_len :].tolist(), skip_special_tokens=True)
+            txt, _ = _decode_rollout(self.tokenizer, row[self.prompt_len :].tolist())
             if not any(s in txt for s in self.stop_strings):
                 return False
         return True
@@ -59,6 +72,14 @@ class RLVRTaskItem:
     reference_answer: str
     grader: Callable[[str], GradeOutcome]
     teacher_prompt: str | None = None
+
+    def grade_submission(self, text: str) -> GradeOutcome:
+        if not text.strip():
+            return GradeOutcome(self.task_id, passed=False, reward=0.0, diagnostics="No completed submission")
+        outcome = self.grader(text)
+        if not math.isfinite(outcome.reward):
+            raise ValueError(f"Non-finite reward for {self.task_id}: {outcome.reward}")
+        return outcome
 
 
 @dataclasses.dataclass(frozen=True)
@@ -250,6 +271,38 @@ class OnlineSDPGRLVRRunner:
                 mask[i, : len(seq)] = 1
         return ids, mask
 
+    def _prepare_completion(self, row: list[int], *, injected: bool = False) -> tuple[list[int], str]:
+        """Keep the sampled token prefix for the loss; expose only the submitted answer for grading and feedback."""
+        ids = []
+        for tok in row[: self.max_new_tokens]:
+            if tok == self.pad_id and tok != self.eos_id:
+                break
+            ids.append(tok)
+            if tok == self.eos_id:
+                break
+
+        text, structured = _decode_rollout(self.tokenizer, ids)
+        ends = [pos + len(s) for s in self.stop_strings if (pos := text.find(s)) >= 0]
+        if ends:
+            text = text[: min(ends)]
+            # A stop can fall inside a token. Keep it, without retokenizing the sampled prefix.
+            lo, hi = 1, len(ids)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                prefix = self.tokenizer.decode(ids[:mid], skip_special_tokens=not structured)
+                if prefix.startswith(text):
+                    hi = mid
+                else:
+                    lo = mid + 1
+            ids = ids[:hi]
+
+        if structured:
+            text = extract_code_block(text)
+        elif injected and not ends and len(ids) < self.max_new_tokens and ids[-1:] != [self.eos_id]:
+            # An injected plain answer gets EOS for training. Never invent a native end-sampling marker.
+            ids.append(self.eos_id)
+        return ids or [self.eos_id], text
+
     @torch.no_grad()
     def evaluate(self, tasks: Sequence[RLVRTaskItem], *, greedy: bool = True) -> dict[str, Any]:
         """Evaluate current policy deterministically on ``tasks`` and return pass rate, mean reward, and samples."""
@@ -271,8 +324,8 @@ class OnlineSDPGRLVRRunner:
         passed = 0
         samples: list[dict[str, Any]] = []
         for task, row in zip(tasks, comp_ids, strict=True):
-            text = self.tokenizer.decode(row.tolist(), skip_special_tokens=True)
-            out = task.grader(text)
+            _, text = self._prepare_completion(row.tolist())
+            out = task.grade_submission(text)
             rewards.append(float(out.reward))
             passed += int(out.passed)
             samples.append(
@@ -330,13 +383,9 @@ class OnlineSDPGRLVRRunner:
         self.model.eval()
         with torch.no_grad():
             if injected_completions is not None:
-                flat_texts = [txt for group in injected_completions for txt in group]
-                comp_seqs = [
-                    (self.tokenizer.encode(txt, add_special_tokens=False) + [self.eos_id])[: self.max_new_tokens]
-                    for txt in flat_texts
+                raw_comp = [
+                    self.tokenizer.encode(txt, add_special_tokens=False) for group in injected_completions for txt in group
                 ]
-                comp_ids, comp_mask = self._right_pad(comp_seqs)
-                decoded = flat_texts
             else:
                 gen_kwargs: dict[str, Any] = {
                     "input_ids": p_ids,
@@ -353,38 +402,18 @@ class OnlineSDPGRLVRRunner:
                         [_StopOnAllStrings(self.tokenizer, p_ids.shape[1], self.stop_strings)]
                     )
                 gen = self.model.generate(**gen_kwargs)
-                raw_comp = gen[:, p_ids.shape[1] :]
-                comp_seqs = []
-                decoded = []
-                for row in raw_comp.tolist():
-                    trimmed: list[int] = []
-                    for tok in row:
-                        if tok == self.pad_id and len(trimmed) > 0:
-                            break
-                        trimmed.append(tok)
-                        if tok == self.eos_id:
-                            break
-                    txt = self.tokenizer.decode(trimmed, skip_special_tokens=True)
-                    if self.stop_strings:
-                        cut = -1
-                        for s in self.stop_strings:
-                            idx = txt.find(s)
-                            if idx != -1:
-                                end_pos = idx + len(s)
-                                if cut == -1 or end_pos < cut:
-                                    cut = end_pos
-                        if cut != -1:
-                            txt = txt[:cut]
-                            trimmed = self.tokenizer.encode(txt, add_special_tokens=False) or trimmed[:1]
-                    comp_seqs.append(trimmed if trimmed else [self.eos_id])
-                    decoded.append(txt)
-                comp_ids, comp_mask = self._right_pad(comp_seqs)
+                raw_comp = gen[:, p_ids.shape[1] :].tolist()
+
+            comp_seqs, decoded = zip(
+                *(self._prepare_completion(row, injected=injected_completions is not None) for row in raw_comp), strict=True
+            )
+            comp_ids, comp_mask = self._right_pad(comp_seqs)
 
             # Old-policy log-probs and teacher logits are computed right below ONLY when active_groups > 0
             # (weights are still frozen in eval mode, so skipping them on degenerate groups is exact and 2x faster).
 
         # 2. Deterministic verifier grading (zero weaker LLM judge!).
-        outcomes = [task.grader(txt) for task, txt in zip(expanded_tasks, decoded, strict=True)]
+        outcomes = [task.grade_submission(txt) for task, txt in zip(expanded_tasks, decoded, strict=True)]
         rewards = torch.tensor([float(o.reward) for o in outcomes], dtype=torch.float32, device=self.device)
         pass_rate = sum(int(o.passed) for o in outcomes) / max(1, len(outcomes))
 

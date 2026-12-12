@@ -61,8 +61,8 @@ class TextConfig:
         return order
 
 
-def read_text_config(checkpoint_directory: Path) -> TextConfig:
-    raw = json.loads((Path(checkpoint_directory) / "config.json").read_text())
+def parse_text_config_bytes(raw_bytes: bytes) -> TextConfig:
+    raw = json.loads(raw_bytes.decode("utf-8"))
     t = raw["text_config"]
     lp = t["loop_config"]
     return TextConfig(
@@ -97,3 +97,7 @@ def read_text_config(checkpoint_directory: Path) -> TextConfig:
         sliding_layers=frozenset(int(x) for x in t["local_layer_ids"]),
         end_of_sequence_token=int(raw["eos_token_id"]),
     )
+
+
+def read_text_config(checkpoint_directory: Path) -> TextConfig:
+    return parse_text_config_bytes((Path(checkpoint_directory) / "config.json").read_bytes())

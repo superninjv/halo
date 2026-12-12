@@ -575,6 +575,8 @@ def _verify_sat_cdcl(stdin_text: str, cand_out: str, oracle_out: str) -> tuple[b
         return False, 0.0, "empty output"
     oracle_is_unsat = oracle_out.strip().startswith("UNSAT")
     if toks[0] == "UNSAT":
+        if len(toks) != 1:
+            return False, 0.0, "unexpected output after UNSAT"
         if oracle_is_unsat:
             return True, 1.0, "ok"
         return False, 0.0, "reported UNSAT on satisfiable CNF"
@@ -794,6 +796,8 @@ def _verify_sliding_puzzle(stdin_text: str, cand_out: str, oracle_out: str) -> t
     opt_s = oracle_out.strip()
     opt_len = 0 if opt_s == "EMPTY" else len(opt_s)
     move_s = cand_out.strip()
+    if not move_s:
+        return False, 0.0, "expected moves or EMPTY"
     moves = "" if move_s == "EMPTY" else move_s
     z = board.index(0)
     dmap = {ch: (dr, dc) for ch, dr, dc in _SLIDE_DIRS}
@@ -1046,6 +1050,8 @@ def _verify_sokoban(stdin_text: str, cand_out: str, oracle_out: str) -> tuple[bo
     opt_s = oracle_out.strip()
     opt_len = 0 if opt_s == "EMPTY" else len(opt_s)
     move_s = cand_out.strip()
+    if not move_s:
+        return False, 0.0, "expected moves or EMPTY"
     moves = "" if move_s == "EMPTY" else move_s
     dmap = {ch: (dr, dc) for ch, dr, dc in _SLIDE_DIRS}
     pr, pc = player
@@ -1287,7 +1293,10 @@ def _verify_rush_hour(stdin_text: str, cand_out: str, oracle_out: str) -> tuple[
         parts = lines[1 + step].split()
         if len(parts) != 2:
             return False, 0.0, f"malformed move at step {step}"
-        vid, delta = int(parts[0]), int(parts[1])
+        try:
+            vid, delta = int(parts[0]), int(parts[1])
+        except ValueError:
+            return False, 0.0, f"non-integer move at step {step}"
         if not (0 <= vid < len(cars)) or delta not in (-1, 1):
             return False, 0.0, f"invalid move ({vid}, {delta}) at step {step}"
         if cars[vid][3] == "H":
@@ -1895,7 +1904,7 @@ class PersistentSandboxBot:
         self.source_code = source_code
         self.language = language.lower().strip()
         self.spec: CompilerSpec = resolve_best_compiler(self.language)
-        self.runner = runner or SandboxRunner(core=0, allow_fallback=True)
+        self.runner = runner or SandboxRunner()
         self.build_timeout_s = build_timeout_s
         self.mem_limit_mb = mem_limit_mb
         self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
@@ -1906,12 +1915,11 @@ class PersistentSandboxBot:
         self.query_count: int = 0
 
     def __enter__(self) -> PersistentSandboxBot:
+        use_bwrap = self.runner.use_bwrap()
         self._tmpdir = tempfile.TemporaryDirectory(prefix=f"rlvr_bot_{self.language}_")
         wd = pathlib.Path(self._tmpdir.name)
         (wd / self.spec.source_name).write_text(self.source_code, encoding="utf-8")
-        env_map = {k: str(wd / v) for k, v in self.spec.env_overrides}
-        for p in env_map.values():
-            pathlib.Path(p).mkdir(parents=True, exist_ok=True)
+        env_map = dict(self.spec.env_overrides)
         if self.spec.compile_argv is not None:
             bres = self.runner.run(
                 self.spec.compile_argv,
@@ -1928,7 +1936,6 @@ class PersistentSandboxBot:
                 return self
 
         # Build persistent bwrap command mirroring SandboxRunner (read-only workdir, --unshare-net, pinned core).
-        use_bwrap = self.runner.probe_bwrap()
         jail_wd = "/sandbox" if use_bwrap else str(wd)
         host_home = pathlib.Path.home()
         clean_env: dict[str, str] = {
@@ -2301,12 +2308,64 @@ if __name__ == "__main__":
 """.strip()
 
 
+def _c4_winning_columns(board: list[list[int]], side: int) -> list[int]:
+    wins = []
+    for col in _c4_legal(board):
+        row = _c4_drop(board, col, side)
+        if _c4_is_win(board, side):
+            wins.append(col)
+        board[row][col] = 0
+    return wins
+
+
+def _c4_tactics(seed: int) -> list[tuple[list[list[int]], int, int]]:
+    """One immediate win and one forced block per column, in seeded order."""
+    rng = random.Random(seed)
+    cases: dict[tuple[bool, int], tuple[list[list[int]], int]] = {}
+    # Start with guaranteed vertical threats. The defender's stones are split
+    # between two other columns so they can't win instead of blocking.
+    for col in range(_C4_COLS):
+        a, b = rng.sample([c for c in range(_C4_COLS) if c != col], 2)
+        threat = (col, a, col, b, col)
+        cases[False, col] = _c4_from_moves(threat)
+        cases[True, col] = _c4_from_moves((*threat, a))
+
+    # Sample one game per slot rather than retrying until all slots fill.
+    # Prefer varied positions, but never ask for a block against a double threat.
+    for _ in range(len(cases)):
+        board, side = _c4_from_moves(())
+        for ply in range(_C4_ROWS * _C4_COLS):
+            legal = _c4_legal(board)
+            _c4_drop(board, rng.choice(legal), side)
+            if _c4_is_win(board, side):
+                break
+            side = 3 - side
+            if ply < 4:
+                continue  # Neither side can have three stones yet.
+            wins = _c4_winning_columns(board, side)
+            if len(wins) == 1:
+                cases[True, wins[0]] = ([row[:] for row in board], side)
+            if wins:
+                continue  # Winning takes precedence over blocking.
+            threats = _c4_winning_columns(board, 3 - side)
+            if len(threats) == 1:
+                col = threats[0]
+                blocked = [row[:] for row in board]
+                _c4_drop(blocked, col, side)
+                # A block can support another winning drop directly above it.
+                if not _c4_winning_columns(blocked, 3 - side):
+                    cases[False, col] = ([row[:] for row in board], side)
+    tactics = [(board, side, col) for (_, col), (board, side) in cases.items()]
+    rng.shuffle(tactics)
+    return tactics
+
+
 class Connect4ArenaEnv:
     """Sandboxed Connect-4 tactical + paired-match adversarial arena across all 5 languages."""
 
     def __init__(self, *, move_timeout_s: float = 0.6, runner: SandboxRunner | None = None) -> None:
         self.move_timeout_s = move_timeout_s
-        self.runner = runner or SandboxRunner(core=0, allow_fallback=True)
+        self.runner = runner or SandboxRunner()
 
     def make_task(self, language: str = "python", *, seed: int = 20261127) -> TaskSpec:
         lang = language.lower().strip()
@@ -2332,15 +2391,8 @@ class Connect4ArenaEnv:
 
     def grade(self, task: TaskSpec, source_code: str) -> GradeOutcome:
         lang = str(task.metadata["language"])
-        # 1. Tactical forced-win & forced-block suite
-        tactics: list[tuple[tuple[int, ...], set[int]]] = [
-            ((3, 0, 3, 0, 3, 1), {3}),  # Player 1 vertical win-in-1 at col 3
-            ((0, 3, 1, 3, 2, 4), {3}),  # Player 1 horizontal win-in-1 at col 3
-            ((3, 0, 3, 1, 3, 2), {3}),  # Player 1 vertical win-in-1 at col 3
-            ((0, 6, 1, 6, 2), {3}),  # Player 2 must block horizontal threat at col 3
-            ((2, 0, 3, 0, 4), {1, 5}),  # Player 2 must block open horizontal threat
-        ]
-        # 2. Paired openings vs L1 (depth=1 tactical) and L2 (depth=3 alpha-beta)
+        tactics = _c4_tactics(int(task.metadata["seed"]))
+        # Paired openings vs L1 (depth=1 tactical) and L2 (depth=3 alpha-beta)
         openings: list[tuple[int, ...]] = [(3, 2), (2, 3)]
 
         with PersistentSandboxBot(source_code, lang, runner=self.runner) as bot:
@@ -2348,18 +2400,17 @@ class Connect4ArenaEnv:
                 return GradeOutcome(task_id=task.task_id, passed=False, reward=0.0, diagnostics=bot.build_error)
 
             tac_ok = 0
-            for seq, good_cols in tactics:
-                board, side = _c4_from_moves(seq)
+            for board, side, answer in tactics:
                 ans, msg = bot.query(_c4_serialize(board, side), timeout_s=self.move_timeout_s)
                 if ans is None:
                     return GradeOutcome(task_id=task.task_id, passed=False, reward=0.0, diagnostics=f"tactic_err: {msg}")
                 try:
-                    col = int(ans.split()[0])
+                    col = int(ans)
                 except ValueError:
                     return GradeOutcome(task_id=task.task_id, passed=False, reward=0.0, diagnostics=f"bad_col: {ans!r}")
                 if not (0 <= col < _C4_COLS) or board[0][col] != 0:
                     return GradeOutcome(task_id=task.task_id, passed=False, reward=0.0, diagnostics=f"illegal_col={col}")
-                if col in good_cols:
+                if col == answer:
                     tac_ok += 1
 
             # Play paired games (candidate plays BOTH Player 1 and Player 2 from each opening).
@@ -2382,7 +2433,7 @@ class Connect4ArenaEnv:
                                 if ans is None:
                                     return GradeOutcome(task_id=task.task_id, passed=False, reward=0.0, diagnostics=f"{opp_name}_err: {msg}")
                                 try:
-                                    col = int(ans.split()[0])
+                                    col = int(ans)
                                 except ValueError:
                                     return GradeOutcome(task_id=task.task_id, passed=False, reward=0.0, diagnostics=f"bad_col: {ans!r}")
                                 if not (0 <= col < _C4_COLS) or board[0][col] != 0:
@@ -2658,7 +2709,7 @@ class OthelloArenaEnv:
 
     def __init__(self, *, move_timeout_s: float = 0.6, runner: SandboxRunner | None = None) -> None:
         self.move_timeout_s = move_timeout_s
-        self.runner = runner or SandboxRunner(core=0, allow_fallback=True)
+        self.runner = runner or SandboxRunner()
 
     def make_task(self, language: str = "python", *, seed: int = 20261127) -> TaskSpec:
         lang = language.lower().strip()

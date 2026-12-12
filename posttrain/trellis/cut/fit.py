@@ -149,6 +149,332 @@ def fit_group(
 
 
 @torch.no_grad()
+def polish_trellis_choices_full_h(
+    trellis: trellis_code.Trellis,
+    targets: torch.Tensor,
+    windows: torch.Tensor,
+    choice: torch.Tensor,
+    moments: torch.Tensor,
+    *,
+    max_passes: int = 2,
+) -> tuple[torch.Tensor, int, float, float]:
+    """Zero-byte full-H coordinate sweep over choice bits with Viterbi state path (`plane.0`) held fixed.
+
+    For each expert in the batch ``[n_exp, R, C]``, keeps ``windows`` fixed (preserving exact
+    8-bit shift-register path validity) and sweeps columns in descending curvature ``H_jj`` order.
+    Changing entry ``(r, j)`` from ``q`` to ``q + delta`` changes the exact full-H loss by
+    ``delta^2 * H_jj - 2 * delta * ((W - Q) @ H)[r, j]``. Only accepts strictly improving flips
+    and reverts any expert whose total decoded H-loss did not strictly improve.
+
+    Returns ``(polished_choice [n_exp, R, C], total_flips, before_cost, after_cost)``.
+    """
+    n_exp, nrows, ncols = targets.shape
+    if trellis.table.shape[1] <= 1 or max_passes <= 0:
+        return choice, 0, 0.0, 0.0
+
+    dev = targets.device
+    table = trellis.table.to(device=dev, dtype=torch.float32)
+    w_f = targets.float()
+    cur_ch = choice.clone()
+
+    # Symmetrize and scale each expert's Hessian to O(1) diagonal for well-conditioned fp32 updates.
+    h_sym = 0.5 * (moments.float() + moments.float().transpose(-1, -2))
+    diag = h_sym.diagonal(dim1=-2, dim2=-1)
+    h_scale = diag.mean(dim=-1, keepdim=True).clamp(min=1e-12)
+    h_norm = h_sym / h_scale.unsqueeze(-1)  # [n_exp, C, C]
+    diag_norm = h_norm.diagonal(dim1=-2, dim2=-1)  # [n_exp, C]
+
+    q_orig = table[windows, choice]
+    orig_costs = torch.empty(n_exp, dtype=torch.float64, device=dev)
+    for e in range(n_exp):
+        orig_costs[e] = cost_of(w_f[e], q_orig[e], h_sym[e]).double()
+
+    # Sweep columns in blocks of 64 by descending mean normalized curvature across the batch.
+    # Inside each block, updates stay inside a small [n_exp, R, B] slice with ZERO per-column
+    # host syncs, followed by one batched GEMM updating the remaining columns of G.
+    col_order_t = torch.argsort(diag_norm.mean(dim=0), descending=True)
+    col_order_list = col_order_t.tolist()
+    e_idx = torch.arange(n_exp, device=dev)[:, None]
+    r_idx = torch.arange(nrows, device=dev)[None, :]
+    total_flips = 0
+    block_cols = 64
+
+    for _ in range(max_passes):
+        q = table[windows, cur_ch]
+        g = torch.bmm(w_f - q, h_norm)  # [n_exp, R, C] = (W - Q) @ H_norm
+        pass_flips_t = torch.zeros((), dtype=torch.int64, device=dev)
+
+        for b0 in range(0, ncols, block_cols):
+            b1 = min(b0 + block_cols, ncols)
+            blk_idx = col_order_t[b0:b1]  # [B]
+            blk_list = col_order_list[b0:b1]
+            blk_len = len(blk_list)
+            # Local [n_exp, R, B] gradient slice and [n_exp, B, B] Hessian submatrix.
+            g_blk = g.index_select(2, blk_idx).clone()
+            h_blk_rows = h_norm.index_select(1, blk_idx)  # [n_exp, B, C]
+            h_blk_local = h_blk_rows.index_select(2, blk_idx)  # [n_exp, B, B]
+            dq_blk = torch.zeros((n_exp, nrows, blk_len), dtype=torch.float32, device=dev)
+
+            for loc_j, j in enumerate(blk_list):
+                h_jj = diag_norm[:, j]  # [n_exp]
+                active_e = h_jj > 1e-12
+                cands = table[windows[:, :, j]]  # [n_exp, R, M]
+                q_j = q[:, :, j]  # [n_exp, R]
+                delta = cands - q_j.unsqueeze(-1)  # [n_exp, R, M]
+                g_j = g_blk[:, :, loc_j].unsqueeze(-1)  # [n_exp, R, 1]
+                lc = delta.square() * h_jj[:, None, None] - 2.0 * delta * g_j
+                best_c = lc.argmin(dim=-1)  # [n_exp, R]
+                best_lc = lc[e_idx, r_idx, best_c]
+                improve = active_e[:, None] & (best_lc < -1e-10) & (best_c != cur_ch[:, :, j])
+                best_val = cands[e_idx, r_idx, best_c]
+                dq = torch.where(improve, best_val - q_j, torch.zeros_like(q_j))
+                cur_ch[:, :, j] = torch.where(improve, best_c, cur_ch[:, :, j])
+                q[:, :, j].add_(dq)
+                dq_blk[:, :, loc_j] = dq
+                g_blk.addcmul_(dq.unsqueeze(-1), h_blk_local[:, loc_j : loc_j + 1, :], value=-1.0)
+                pass_flips_t.add_(improve.sum())
+
+            # Single batched GEMM propagating all block updates to all columns of G.
+            g.baddbmm_(dq_blk, h_blk_rows, beta=1.0, alpha=-1.0)
+
+        pass_flips = int(pass_flips_t.item())
+        total_flips += pass_flips
+        if pass_flips == 0:
+            break
+
+    # Safety gate: keep polished choices ONLY for experts whose exact full-H loss strictly improved.
+    q_new = table[windows, cur_ch]
+    final_costs = orig_costs.clone()
+    for e in range(n_exp):
+        nc = cost_of(w_f[e], q_new[e], h_sym[e]).double()
+        if bool(torch.isfinite(nc).item()) and float(nc.item()) < float(orig_costs[e].item()):
+            final_costs[e] = nc
+        else:
+            cur_ch[e] = choice[e]
+
+    return cur_ch, total_flips, float(orig_costs.sum().item()), float(final_costs.sum().item())
+
+
+@torch.no_grad()
+def refine_selected_pack(
+    *,
+    src_tag: str,
+    dst_tag: str,
+    statistics_name: str,
+    polish_choices: bool = False,
+    polish_passes: int = 1,
+    refine_scale: bool = True,
+    device: str = "cuda",
+) -> dict[str, float | int | str | bool]:
+    """Zero-byte post-assembly refinement operating ONLY on the 6,144 selected experts of ``fit-{src_tag}``.
+
+    Reads packed whole-expert shards ``layer{l}.{part}.fit-{src_tag}.b{b}.safetensors``, runs
+    optional fixed-path full-H choice polish (`polish_choices=True`) and/or closed-form per-expert
+    H-optimal scalar refinement (`refine_scale=True`), and writes a standalone ``fit-{dst_tag}``
+    pack preserving exact whole-expert schema and ``table_sha256`` metadata without mutating
+    either ``src_tag`` or the canonical uniform banks ``v2..v5``.
+    """
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+
+    from cut.streamed import CHECKPOINT_FILE, TEXT_PREFIX, _unpack_batch, cap_card_memory
+    from reference import expert_formats
+    from reference.model import ExpertLayer
+
+    if src_tag == dst_tag:
+        raise ValueError("Refusing in-place overwrite: src_tag and dst_tag must differ")
+    if not polish_choices and not refine_scale:
+        raise ValueError("refine_selected_pack requires at least one of polish_choices or refine_scale")
+    t0 = time.time()
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        cap_card_memory()
+    ckpt_dir = checkpoint_directory()
+    ckpt_path = ckpt_dir / CHECKPOINT_FILE
+    cfg = read_text_config(ckpt_dir)
+    stats = Statistics(statistics_name)
+    cache_dir = trellis_code.cache_directory()
+    byte_table = expert_formats.nvfp4_byte_table(dev)
+    shifts = torch.tensor(trellis_code._UNPACK_SHIFTS, dtype=torch.uint8, device=dev)
+
+    with safe_open(ckpt_path, framework="pt", device="cpu") as sf:
+        all_keys = [k for k in sf.keys() if ".mlp.experts." in k]
+
+    trellises = {b: trellis_code.load_trellis(b, dev) for b in (2, 3, 4, 5)}
+    table_shas = {b: trellis_code.table_hash(trellises[b].table) for b in (2, 3, 4, 5)}
+
+    total_experts = 0
+    improved_experts = 0
+    total_flips = 0
+    total_before = 0.0
+    total_after = 0.0
+    files_written = 0
+
+    for layer in range(cfg.num_layers):
+        prefix = f"{TEXT_PREFIX}layers.{layer}.mlp.experts."
+        with safe_open(ckpt_path, framework="pt", device="cpu") as sf:
+            packed = {k[len(prefix) :]: sf.get_tensor(k).to(dev) for k in all_keys if k.startswith(prefix)}
+        helper = ExpertLayer(packed, byte_table)
+        orig_gu: torch.Tensor | None = None
+
+        for part, key in (("gate-up", "w13"), ("down", "w2")):
+            w0 = helper.unpack(key, 0)
+            orig = torch.empty((cfg.experts, *w0.shape), dtype=torch.float32, device=dev)
+            for s0 in range(0, cfg.experts, 16):
+                s1 = min(s0 + 16, cfg.experts)
+                orig[s0:s1] = _unpack_batch(helper, key, s0, s1)
+            if part == "gate-up":
+                moments_cpu = stats.gate_up_moments(layer, dev).cpu()
+                orig_gu = orig
+            else:
+                assert orig_gu is not None
+                moments_cpu = stats.down_moments(layer, orig_gu).cpu()
+                del orig_gu
+                orig_gu = None
+
+            dst_stem = f"layer{layer}.{part}.fit-{dst_tag}"
+            for stale in cache_dir.glob(f"{dst_stem}.b*.safetensors"):
+                stale.unlink()
+            shadow = cache_dir / f"layer{layer}.{part}.fit-{src_tag}.safetensors"
+            if shadow.exists():
+                raise RuntimeError(f"Refusing shadow single-file pack: {shadow}")
+
+            ncols = int(orig.shape[-1])
+            seen_eids: set[int] = set()
+            for b in (2, 3, 4, 5):
+                src_p = cache_dir / f"layer{layer}.{part}.fit-{src_tag}.b{b}.safetensors"
+                if not src_p.is_file():
+                    continue
+                with safe_open(src_p, framework="pt", device="cpu") as sf:
+                    keys = set(sf.keys())
+                    meta = dict(sf.metadata() or {})
+                expected_keys = {"experts", "scale", "start_state", *(f"plane.{p}" for p in range(b))}
+                if keys != expected_keys:
+                    raise RuntimeError(
+                        f"Refusing non-production shard {src_p.name}: keys={sorted(keys)} != {sorted(expected_keys)}"
+                    )
+                if meta.get("table_sha256") != table_shas[b]:
+                    raise RuntimeError(f"{src_p.name}: table_sha256 mismatch vs trellis-table-{b}bit")
+
+                sd = load_file(src_p)
+                eids_t = sd["experts"].to(torch.int64)
+                eids = eids_t.tolist()
+                for ei in eids:
+                    if ei in seen_eids or not (0 <= ei < cfg.experts):
+                        raise RuntimeError(f"{src_p.name}: duplicate or invalid expert id {ei}")
+                    seen_eids.add(ei)
+                n_e = len(eids)
+                sc_orig = sd["scale"].float().clone()
+                sc_out = sc_orig.clone()
+                starts_out = sd["start_state"].clone()
+                planes_out = [sd[f"plane.{p}"].clone() for p in range(b)]
+
+                tr = trellises[b]
+                for i0 in range(0, n_e, EXPERTS_TOGETHER):
+                    i1 = min(i0 + EXPERTS_TOGETHER, n_e)
+                    grp_e = eids[i0:i1]
+                    grp_t = torch.tensor(grp_e, dtype=torch.int64, device=dev)
+                    hm = moments_cpu[grp_e].to(dev)
+                    orig_blk = orig[grp_t]  # [B, R, C]
+                    sc_blk = sc_orig[i0:i1].to(dev)  # [B]
+
+                    p0 = trellis_code.unpack_bits_device(sd["plane.0"][i0:i1].to(dev), ncols, shifts)
+                    st_blk = sd["start_state"][i0:i1].to(dev)
+                    win = trellis_code.windows_from_path(st_blk, p0, tr.state_bits)
+                    ch = torch.zeros_like(win)
+                    for p_i in range(1, b):
+                        ch |= trellis_code.unpack_bits_device(sd[f"plane.{p_i}"][i0:i1].to(dev), ncols, shifts).to(torch.int64) << (p_i - 1)
+
+                    vals_before = tr.values(win, ch)
+                    cost_before = [cost_of(orig_blk[k], vals_before[k] * sc_blk[k], hm[k]).double().item() for k in range(i1 - i0)]
+
+                    ch_cand = ch
+                    if polish_choices and b > 1:
+                        safe_sc = torch.where(sc_blk.abs() > 1e-12, sc_blk, torch.ones_like(sc_blk))
+                        norm_tgt = orig_blk / safe_sc[:, None, None]
+                        ch_cand, n_flips, _, _ = polish_trellis_choices_full_h(
+                            tr, norm_tgt, win, ch, hm, max_passes=polish_passes
+                        )
+                        total_flips += n_flips
+
+                    vals_cand = tr.values(win, ch_cand)
+                    sc_cand = sc_blk.clone()
+                    if refine_scale:
+                        for k in range(i1 - i0):
+                            fac = optimal_h_scale_factor(orig_blk[k], vals_cand[k] * sc_blk[k], hm[k])
+                            if math.isfinite(fac) and fac > 0.0:
+                                sc_cand[k] = sc_blk[k] * fac
+
+                    keep_mask = torch.zeros(i1 - i0, dtype=torch.bool)
+                    for k in range(i1 - i0):
+                        c_bef = cost_before[k]
+                        c_aft = cost_of(orig_blk[k], vals_cand[k] * sc_cand[k], hm[k]).double().item()
+                        total_before += c_bef
+                        total_experts += 1
+                        if math.isfinite(c_aft) and c_aft < c_bef:
+                            keep_mask[k] = True
+                            sc_out[i0 + k] = sc_cand[k].cpu()
+                            total_after += c_aft
+                            improved_experts += 1
+                        else:
+                            total_after += c_bef
+
+                    if polish_choices and bool(keep_mask.any().item()):
+                        km_dev = keep_mask.to(dev)
+                        final_ch = torch.where(km_dev[:, None, None], ch_cand, ch)
+                        st_new, pls_new = trellis_code.pack_code(win, final_ch, b)
+                        starts_out[i0:i1] = st_new.cpu()
+                        for p_i in range(b):
+                            planes_out[p_i][i0:i1] = pls_new[p_i].cpu()
+
+                payload: dict[str, torch.Tensor] = {
+                    "experts": sd["experts"].to(torch.int32).contiguous(),
+                    "scale": sc_out.to(torch.float32).contiguous(),
+                    "start_state": starts_out.to(torch.uint8).contiguous(),
+                }
+                for p_i in range(b):
+                    payload[f"plane.{p_i}"] = planes_out[p_i].to(torch.uint8).contiguous()
+                dst_p = cache_dir / f"{dst_stem}.b{b}.safetensors"
+                tmp_p = dst_p.with_suffix(".partial")
+                save_file(payload, tmp_p, metadata={"table_sha256": table_shas[b]})
+                tmp_p.rename(dst_p)
+                files_written += 1
+
+            if len(seen_eids) != cfg.experts:
+                raise RuntimeError(
+                    f"layer{layer}.{part}.fit-{src_tag}: covered {len(seen_eids)} != {cfg.experts} experts"
+                )
+            del moments_cpu
+            if part == "down":
+                del orig
+        del packed, helper
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+
+    rel_drop = 100.0 * (total_before - total_after) / max(total_before, 1e-30)
+    report: dict[str, float | int | str | bool] = {
+        "schema": "selected_pack_refinement.v1",
+        "src_tag": src_tag,
+        "dst_tag": dst_tag,
+        "polish_choices": bool(polish_choices),
+        "polish_passes": int(polish_passes) if polish_choices else 0,
+        "refine_scale": bool(refine_scale),
+        "total_experts": total_experts,
+        "improved_experts": improved_experts,
+        "total_flips": total_flips,
+        "h_loss_drop_pct": round(rel_drop, 4),
+        "files_written": files_written,
+        "seconds": round(time.time() - t0, 1),
+    }
+    print(
+        f"[refine_selected_pack] {src_tag} -> {dst_tag} (polish={polish_choices}, refine_scale={refine_scale}): "
+        f"{improved_experts}/{total_experts} improved, flips={total_flips:,}, H-loss {rel_drop:+.3f}% ({report['seconds']:.1f}s)",
+        flush=True,
+    )
+    return report
+
+
+@torch.no_grad()
 def fit_group_levels(levels: torch.Tensor, targets: torch.Tensor, factor: torch.Tensor) -> torch.Tensor:
     n_exp, nrows, ncols = targets.shape
     edges = (0.5 * (levels[:, :-1] + levels[:, 1:])).contiguous()
@@ -424,6 +750,15 @@ class FitCut(Cut):
                 all_lvls.append(lvls * eff_sc[grp, None])
             else:
                 w, ch = fit_group(trellis, tgt, inverse_factor(hm), args.block, args.look_ahead)
+                if getattr(args, "polish_choices", False) and bits > 1:
+                    ch, _, _, _ = polish_trellis_choices_full_h(
+                        trellis,
+                        ref_tgt,
+                        w,
+                        ch,
+                        hm,
+                        max_passes=int(getattr(args, "polish_passes", 2)),
+                    )
                 if getattr(args, "refine_scale", False):
                     vals = trellis.values(w, ch)
                     for loc_i, eid in enumerate(grp.tolist()):
@@ -455,8 +790,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Hessian-weighted GPTQ Trellis/Lloyd fitter for MoE experts.")
     ap.add_argument("name")
     ap.add_argument("--statistics", required=True)
-    ap.add_argument("--layers", required=True)
-    ap.add_argument("--part", required=True, choices=("gate-up", "down"))
+    ap.add_argument("--layers", default=None)
+    ap.add_argument("--part", default=None, choices=("gate-up", "down"))
     ap.add_argument("--bits", type=float)
     ap.add_argument("--bits-table", type=Path)
     ap.add_argument("--code", default="trellis", choices=("trellis", "levels"))
@@ -469,8 +804,27 @@ def main() -> None:
     ap.add_argument("--look-ahead", type=int, default=LOOK_AHEAD_COLUMNS)
     ap.add_argument("--scale-multipliers", default="")
     ap.add_argument("--refine-scale", action="store_true")
+    ap.add_argument("--polish-choices", action="store_true", help="run zero-byte full-H fixed-path choice-bit coordinate sweep after Viterbi")
+    ap.add_argument("--polish-passes", type=int, default=1, help="max full-H choice-bit sweep passes (default 1)")
+    ap.add_argument("--refine-selected-from", default="", help="if set, refine ONLY selected shards of fit-SRC into fit-NAME instead of fitting from scratch")
+    ap.add_argument("--out-report", type=Path, default=None, help="optional JSON report path for --refine-selected-from")
     ap.add_argument("--no-per-tile-scale", action="store_true")
     args = ap.parse_args()
+    if args.refine_selected_from:
+        rep = refine_selected_pack(
+            src_tag=args.refine_selected_from,
+            dst_tag=args.name,
+            statistics_name=args.statistics,
+            polish_choices=bool(args.polish_choices),
+            polish_passes=int(args.polish_passes),
+            refine_scale=bool(args.refine_scale),
+        )
+        if args.out_report is not None:
+            args.out_report.parent.mkdir(parents=True, exist_ok=True)
+            args.out_report.write_text(json.dumps(rep, indent=1) + "\n")
+        return
+    if not args.layers or not args.part:
+        raise SystemExit("specify --layers and --part (or use --refine-selected-from)")
     if (args.bits is None) == (args.bits_table is None):
         raise SystemExit("specify exactly one of --bits or --bits-table")
 

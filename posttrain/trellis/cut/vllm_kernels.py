@@ -1274,6 +1274,77 @@ def trellis_viterbi_block(
     )
 
 
+@triton.jit
+def _trellis_pick_choice_kernel(
+    Rows,
+    Windows,
+    Table,
+    Choice,
+    total_elems,
+    NUM_CHOICES: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+):
+    """Fused argmin_c |row - table[window, c]| purely in registers (eliminates [R, B, C] FP32 alloc!).
+
+    Matches `(rows[..., None] - table[windows]).abs().argmin(-1)` bit-for-bit including strict `<`
+    tie-breaking favoring the lowest choice index `0 .. NUM_CHOICES-1`.
+    """
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK_E + tl.arange(0, BLOCK_E)
+    mask = offs < total_elems
+
+    r_val = tl.load(Rows + offs, mask=mask, other=0.0).to(tl.float32)
+    w_idx = tl.load(Windows + offs, mask=mask, other=0).to(tl.int64)
+    t_base = Table + w_idx * NUM_CHOICES
+
+    best_err = tl.abs(r_val - tl.load(t_base + 0, mask=mask, other=0.0).to(tl.float32))
+    best_c = tl.zeros([BLOCK_E], dtype=tl.int32)
+    for j in tl.static_range(1, NUM_CHOICES):
+        t_val = tl.load(t_base + j, mask=mask, other=0.0).to(tl.float32)
+        err = tl.abs(r_val - t_val)
+        better = err < best_err
+        best_c = tl.where(better, j, best_c)
+        best_err = tl.where(better, err, best_err)
+
+    tl.store(Choice + offs, best_c.to(tl.int64), mask=mask)
+
+
+def trellis_pick_choice(
+    rows: torch.Tensor,
+    windows: torch.Tensor,
+    table: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fused zero-allocation choice selection matching `(rows[..., None] - table[windows]).abs().argmin(-1)`."""
+    rc = rows.contiguous()
+    wc = windows.contiguous()
+    tc = table.contiguous()
+    num_choices = int(tc.shape[1])
+    choice = out if (out is not None and out.is_contiguous()) else torch.empty_like(wc, dtype=torch.int64)
+    total = int(rc.numel())
+    if total == 0:
+        return choice
+    use_triton = rc.is_cuda or (
+        os.environ.get("TRITON_INTERPRET", "0") == "1"
+        and type(_trellis_pick_choice_kernel).__name__ == "InterpretedFunction"
+    )
+    if use_triton:
+        block_e = 1024
+        _trellis_pick_choice_kernel[(triton.cdiv(total, block_e),)](
+            rc, wc, tc, choice, total, NUM_CHOICES=num_choices, BLOCK_E=block_e, num_warps=4
+        )
+        if out is not None and choice is not out:
+            out.copy_(choice)
+            return out
+        return choice
+    res = (rc[..., None] - tc[wc]).abs().argmin(-1)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
 # ----------------------------------------------------------------------------------------
 # 7. Fused upper-triangular grouped SYRK for streaming MoE Hessian accumulation
 # ----------------------------------------------------------------------------------------

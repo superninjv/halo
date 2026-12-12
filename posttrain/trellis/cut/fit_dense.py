@@ -81,6 +81,128 @@ def grid_scales(matrix: torch.Tensor, bits: int, group: int | None, clip: bool =
 
 
 @torch.no_grad()
+def refine_dense_group_scales_h(
+    matrix: torch.Tensor,
+    numbers: torch.Tensor,
+    scales_g: torch.Tensor,
+    moments: torch.Tensor,
+    group: int,
+    *,
+    damping: float = 1e-6,
+    row_chunk: int = 128,
+) -> tuple[torch.Tensor, int, float, float]:
+    """Zero-byte full-H optimal group-scale solve ``(A H A^T) s = A H w`` for fixed integer codes.
+
+    For every row ``r`` with fixed quantized integers ``numbers[r]`` and group size ``group``,
+    solves the ridge-stabilized normal equations shrunk toward ``scales_g[r]``, rounds the
+    candidate scales to FP16, and retains the new scales on row ``r`` ONLY if the exact
+    FP16-decoded H-weighted loss ``||(w_r - q_r) H^{1/2}||^2`` strictly improves.
+
+    Returns ``(refined_scales_f16 [R, n_g], improved_rows, before_cost, after_cost)``.
+    """
+    nrows, ncols = matrix.shape
+    if ncols % group != 0:
+        raise ValueError(f"group {group} does not divide ncols {ncols}")
+    n_g = ncols // group
+    dev = matrix.device
+
+    h_sym = 0.5 * (moments.float() + moments.float().T)
+    h_scale = float(h_sym.diagonal().mean().item())
+    out_scales = scales_g.half().clone()
+    if h_scale <= 0.0 or not math.isfinite(h_scale):
+        return out_scales, 0, 0.0, 0.0
+
+    h_norm = h_sym / h_scale
+    h_4d = h_norm.view(n_g, group, n_g, group)
+    eye_g = torch.eye(n_g, dtype=torch.float64, device=dev)
+
+    improved_rows = 0
+    tot_before = 0.0
+    tot_after = 0.0
+
+    for r0 in range(0, nrows, row_chunk):
+        r1 = min(r0 + row_chunk, nrows)
+        bsz = r1 - r0
+        w_c = matrix[r0:r1].float()
+        n_c = numbers[r0:r1].float()
+        s_old = out_scales[r0:r1].float()  # exact FP16-rounded baseline scales
+        n_blk = n_c.view(bsz, n_g, group)
+
+        # Normal equations: G[b, i, j] = sum_{p,q} N[b,i,p] H[i,p,j,q] N[b,j,q]
+        nh = torch.einsum("bip,ipjq->bijq", n_blk, h_4d)
+        gram = (nh * n_blk.unsqueeze(1)).sum(dim=-1).double()
+        gram = 0.5 * (gram + gram.transpose(-1, -2))
+        wh = (w_c @ h_norm).view(bsz, n_g, group)
+        rhs = (wh * n_blk).sum(dim=-1).double()
+
+        # Ridge centered on s_old so all-zero or ill-conditioned groups cleanly keep s_old.
+        diag_mean = gram.diagonal(dim1=-2, dim2=-1).mean(dim=-1).clamp(min=1e-12)
+        reg = (float(damping) * diag_mean).clamp(min=1e-9)
+        gram_reg = gram + reg[:, None, None] * eye_g.unsqueeze(0)
+        rhs_reg = rhs + reg[:, None] * s_old.double()
+
+        try:
+            s_solved = torch.linalg.solve(gram_reg, rhs_reg.unsqueeze(-1)).squeeze(-1)
+        except RuntimeError:
+            s_solved = s_old.double()
+
+        # Clamp non-negative and guard against extreme outlier blowup before FP16 rounding.
+        hi_cap = (s_old.double() * 2.0).clamp(min=1e-6)
+        s_cand = s_solved.clamp(min=0.0).minimum(hi_cap)
+        s_f16 = s_cand.half().float()
+
+        q_old = (n_blk * s_old.unsqueeze(-1)).reshape(bsz, ncols)
+        q_new = (n_blk * s_f16.unsqueeze(-1)).reshape(bsz, ncols)
+        diff_old = w_c - q_old
+        diff_new = w_c - q_new
+        err_old = ((diff_old @ h_norm) * diff_old).sum(dim=-1)
+        err_new = ((diff_new @ h_norm) * diff_new).sum(dim=-1)
+
+        better = torch.isfinite(err_new) & (err_new < err_old)
+        improved_rows += int(better.sum().item())
+        out_scales[r0:r1] = torch.where(better.unsqueeze(-1), s_f16, s_old).half()
+        tot_before += float(err_old.double().sum().item()) * h_scale
+        tot_after += float(torch.where(better, err_new, err_old).double().sum().item()) * h_scale
+
+    return out_scales, improved_rows, tot_before, tot_after
+
+
+def pack_dense_5bit(numbers_i8: torch.Tensor) -> torch.Tensor:
+    """Losslessly bit-pack signed 5-bit integers in ``[-15, 15]`` (8 values -> 5 uint8 bytes)."""
+    if numbers_i8.dtype != torch.int8:
+        raise ValueError(f"Expected int8 tensor, got {numbers_i8.dtype}")
+    if int(numbers_i8.min().item()) < -15 or int(numbers_i8.max().item()) > 15:
+        raise ValueError("Values outside signed 5-bit [-15, 15] range")
+    if numbers_i8.shape[-1] % 8 != 0:
+        raise ValueError(f"Last dim {numbers_i8.shape[-1]} must be divisible by 8")
+    u = (numbers_i8.to(torch.int16) + 15).to(torch.uint8).reshape(*numbers_i8.shape[:-1], -1, 8)
+    b0 = (u[..., 0] & 0x1F) | ((u[..., 1] & 0x07) << 5)
+    b1 = ((u[..., 1] >> 3) & 0x03) | ((u[..., 2] & 0x1F) << 2) | ((u[..., 3] & 0x01) << 7)
+    b2 = ((u[..., 3] >> 1) & 0x0F) | ((u[..., 4] & 0x0F) << 4)
+    b3 = ((u[..., 4] >> 4) & 0x01) | ((u[..., 5] & 0x1F) << 1) | ((u[..., 6] & 0x03) << 6)
+    b4 = ((u[..., 6] >> 2) & 0x07) | ((u[..., 7] & 0x1F) << 3)
+    return torch.stack((b0, b1, b2, b3, b4), dim=-1).reshape(*numbers_i8.shape[:-1], -1).contiguous()
+
+
+def unpack_dense_5bit(packed_u8: torch.Tensor, cols: int) -> torch.Tensor:
+    """Exact inverse of :func:`pack_dense_5bit` returning int8 values in ``[-15, 15]``."""
+    if cols % 8 != 0 or packed_u8.shape[-1] != (cols // 8) * 5:
+        raise ValueError(f"Packed shape {tuple(packed_u8.shape)} incompatible with cols={cols}")
+    b = packed_u8.reshape(*packed_u8.shape[:-1], cols // 8, 5)
+    b0, b1, b2, b3, b4 = b[..., 0], b[..., 1], b[..., 2], b[..., 3], b[..., 4]
+    u0 = b0 & 0x1F
+    u1 = ((b0 >> 5) & 0x07) | ((b1 & 0x03) << 3)
+    u2 = (b1 >> 2) & 0x1F
+    u3 = ((b1 >> 7) & 0x01) | ((b2 & 0x0F) << 1)
+    u4 = ((b2 >> 4) & 0x0F) | ((b3 & 0x01) << 4)
+    u5 = (b3 >> 1) & 0x1F
+    u6 = ((b3 >> 6) & 0x03) | ((b4 & 0x07) << 2)
+    u7 = (b4 >> 3) & 0x1F
+    u = torch.stack((u0, u1, u2, u3, u4, u5, u6, u7), dim=-1).reshape(*packed_u8.shape[:-1], cols)
+    return (u.to(torch.int16) - 15).to(torch.int8).contiguous()
+
+
+@torch.no_grad()
 def fit_matrix(
     matrix: torch.Tensor,
     moments: torch.Tensor,
@@ -88,6 +210,8 @@ def fit_matrix(
     group: int | None,
     clip: bool = False,
     damping_ratio: float = 0.01,
+    refine_scales_h: bool = False,
+    refine_damping: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor, float, float]:
     top = (1 << (bits - 1)) - 1
     scales = grid_scales(matrix, bits, group, clip=clip)
@@ -109,6 +233,13 @@ def fit_matrix(
                 tgt[:, c + 1 : c1] -= e.unsqueeze(1) * u_fac[c, None, c + 1 : c1]
                 errs[:, c - c0] = e
             tgt[:, c1:] -= errs @ u_fac[c0:c1, c1:]
+
+    if refine_scales_h and group is not None:
+        s_compact = scales[:, ::group].half().contiguous()
+        s_ref, n_imp, _cb, _ca = refine_dense_group_scales_h(
+            matrix, numbers, s_compact, moments, group, damping=refine_damping
+        )
+        scales = s_ref.float().unsqueeze(-1).expand(-1, -1, group).reshape_as(matrix)
 
     hm = moments.float()
     tot_size = tot_plain = tot_fit = 0.0
@@ -213,6 +344,8 @@ def main() -> None:
     ap.add_argument("--layers", default="*")
     ap.add_argument("--grid", required=True)
     ap.add_argument("--clip", action="store_true")
+    ap.add_argument("--refine-scales-h", action="store_true", help="re-solve per-group FP16 scales under full H for fixed GPTQ codes")
+    ap.add_argument("--refine-damping", type=float, default=1e-6, help="ridge damping for --refine-scales-h")
     ap.add_argument("--group", type=int, default=None)
     ap.add_argument("--block", type=int, default=32)
     ap.add_argument("--scale-mult", type=float, default=1.0)
@@ -265,7 +398,15 @@ def main() -> None:
                 grp = None if kind == "rows" else (args.group or BLOCK_GROUP)
                 if grp is not None and mat.shape[1] % grp != 0:
                     raise SystemExit(f"--group {grp} does not divide cols {mat.shape[1]} of {tname}")
-                nums, scs, pdb, fdb = fit_matrix(mat, hm, bits, grp, clip=args.clip)
+                nums, scs, pdb, fdb = fit_matrix(
+                    mat,
+                    hm,
+                    bits,
+                    grp,
+                    clip=args.clip,
+                    refine_scales_h=bool(args.refine_scales_h),
+                    refine_damping=float(args.refine_damping),
+                )
                 packed[f"{tname}.numbers"] = nums.cpu()
                 packed[f"{tname}.scales"] = (scs[:, :1] if grp is None else scs[:, ::grp].half()).contiguous().cpu()
                 meta[f"{tname}.grid"] = args.grid

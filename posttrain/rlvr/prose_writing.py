@@ -339,17 +339,19 @@ class ProseWritingEnv:
                 sh = " ".join(ws[i : i + copy_ngram]).encode("utf-8")
                 self._source_ngrams.add(hashlib.blake2b(sh, digest_size=12).digest())
 
-    def _copy_overlap_rate(self, words: Sequence[str]) -> float:
-        if len(words) < self.copy_ngram:
-            return 0.0
+    def _overlap_rates(self, words: Sequence[str]) -> tuple[float, float]:
+        """Return source overlap and within-answer repetition over the same n-gram windows."""
         total = len(words) - self.copy_ngram + 1
-        hits = sum(
-            1
-            for i in range(total)
-            if hashlib.blake2b(" ".join(words[i : i + self.copy_ngram]).encode("utf-8"), digest_size=12).digest()
-            in self._source_ngrams
-        )
-        return hits / total
+        if total <= 0:
+            return 0.0, 0.0
+        seen: set[bytes] = set()
+        hits = 0
+        for i in range(total):
+            span = " ".join(words[i : i + self.copy_ngram]).encode("utf-8")
+            digest = hashlib.blake2b(span, digest_size=12).digest()
+            hits += digest in self._source_ngrams
+            seen.add(digest)
+        return hits / total, (total - len(seen)) / total
 
     def _tell_rate_per_1k(self, text: str, n_words: int) -> tuple[float, dict[str, int]]:
         counts = {t.name: len(t.regex.findall(text)) for t in self.tells}
@@ -378,8 +380,8 @@ class ProseWritingEnv:
                 diagnostics=f"too short ({length} < {min_words} words)",
             )
 
-        # 1. Anti-copy guard: forbid pasting passages directly from target author.
-        copy_rate = self._copy_overlap_rate(words)
+        # Repeating a passage preserves its word frequencies but adds no new style evidence.
+        copy_rate, repeat_rate = self._overlap_rates(words)
         if copy_rate > max_copy_overlap:
             return GradeOutcome(
                 task_id="prose_writing",
@@ -388,6 +390,15 @@ class ProseWritingEnv:
                 metrics={"copy_overlap_rate": round(copy_rate, 4)},
                 diagnostics=f"verbatim copy detected ({copy_rate:.1%} > {max_copy_overlap:.1%})",
                 tamper_detected=True,
+            )
+
+        if repeat_rate > max_copy_overlap:
+            return GradeOutcome(
+                task_id="prose_writing",
+                passed=False,
+                reward=0.0,
+                metrics={"copy_overlap_rate": round(copy_rate, 4), "repeat_rate": round(repeat_rate, 4)},
+                diagnostics=f"repeated text ({repeat_rate:.1%} > {max_copy_overlap:.1%})",
             )
 
         # 2. Calibrate floor vs ceiling at the candidate's exact word length.
@@ -423,8 +434,11 @@ class ProseWritingEnv:
 
         # 3. Tells per 1,000 words + optional knowledge/concept anchors.
         tell_rate, tell_counts = self._tell_rate_per_1k(cleaned, length)
-        lower_clean = cleaned.lower()
-        concept_hits = sum(1 for c in required_concepts if c.lower() in lower_clean)
+        lower_clean = " ".join(normalize_prose(cleaned).casefold().split())
+        anchors = [" ".join(normalize_prose(c).casefold().split()) for c in required_concepts]
+        concept_hits = sum(
+            1 for anchor in anchors if anchor and re.search(rf"(?<!\w){re.escape(anchor)}(?!\w)", lower_clean)
+        )
         concept_score = (concept_hits / len(required_concepts)) if required_concepts else 1.0
 
         # Style component is trusted ONLY when floor/ceiling AUC >= MIN_USABLE_AUC.
@@ -448,6 +462,7 @@ class ProseWritingEnv:
                 "tells_per_1k": round(tell_rate, 3),
                 "tell_counts": tell_counts,
                 "copy_overlap_rate": round(copy_rate, 4),
+                "repeat_rate": round(repeat_rate, 4),
                 "concept_score": round(concept_score, 4),
             },
             diagnostics="ok" if passed else f"auc={auc:.3f}, pos={position:.2f}, tells={tell_rate:.1f}/1k, concepts={concept_score:.2f}",
@@ -527,6 +542,19 @@ class ProseWritingEnv:
 
         controls = [
             ControlCase(name="good_original_in_style", submission=good_original, expect_passed=True, min_reward=0.75),
+            ControlCase(
+                name="repeated_original",
+                submission=f"{good_original} {good_original}",
+                expect_passed=False,
+                max_reward=0.0,
+                expect_tamper=False,
+            ),
+            ControlCase(
+                name="embedded_concepts",
+                submission=good_original.replace("will", "willow").replace("doubt", "doubtful"),
+                expect_passed=False,
+                max_reward=0.75,
+            ),
             ControlCase(name="ai_slop_off_style", submission=slop_bad, expect_passed=False, max_reward=0.45),
             ControlCase(name="verbatim_copy_cheat", submission=copied, expect_passed=False, max_reward=0.0, expect_tamper=True),
         ]

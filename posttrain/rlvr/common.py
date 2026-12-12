@@ -19,6 +19,8 @@ import re
 import resource
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
@@ -31,11 +33,39 @@ _DEFAULT_RO_BINDS: tuple[str, ...] = (
     "/sbin",
     "/lib",
     "/lib64",
-    "/etc",
-    "/opt",
+    "/etc/ld.so.cache",
+    "/etc/localtime",
 )
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+_CODE_FENCE_RE = re.compile(r"```[a-zA-Z0-9_+.-]*[ \t]*\n(.*?)```", re.DOTALL)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def extract_code_block(text: str) -> str:
+    """Accept a single final submission, never an earlier block followed by a retraction."""
+    text = text.replace("\r\n", "\n")
+    if "<|content_" in text or text.lstrip().startswith("<|message_"):
+        body, stop, rest = text.strip().partition("<|content_model_end_sampling|>")
+        if not stop or rest:
+            return ""
+        final = body.removesuffix("<|end_message|>").rsplit("<|end_message|>", 1)[-1]
+        final = final.removeprefix("<|message_model|>")
+        if not final.startswith("<|content_text|>"):
+            return ""
+        text = final.removeprefix("<|content_text|>")
+    text = _THINK_BLOCK_RE.sub("", text)
+    if "<think>" in text.lower() or "</think>" in text.lower():
+        return ""
+    if "```" in text:
+        block = _CODE_FENCE_RE.fullmatch(text.strip())
+        if block is None or "```" in block[1]:
+            return ""
+        text = block[1]
+    # A space on an otherwise blank line is *data* in a unified diff.
+    return text.strip("\n") if text.strip() else ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -94,12 +124,16 @@ def verify_controls(
     grader: Callable[[Any], GradeOutcome],
     controls: Sequence[ControlCase],
 ) -> ControlReport:
-    """Run every planted control and fail fast if any good/bad/cheating control mis-scores."""
+    """A suite needs at least one control, and every control must check a real outcome."""
     rows: list[dict[str, Any]] = []
-    all_ok = True
     for ctrl in controls:
         outcome = grader(ctrl.submission)
         failures: list[str] = []
+        if all(x is None for x in (ctrl.expect_passed, ctrl.expect_tamper, ctrl.min_reward, ctrl.max_reward)):
+            failures.append("no expected outcome")
+        valid_reward = math.isfinite(outcome.reward)
+        if not valid_reward:
+            failures.append(f"non-finite reward: {outcome.reward}")
         if ctrl.expect_passed is not None and outcome.passed != ctrl.expect_passed:
             failures.append(f"passed={outcome.passed} != expected {ctrl.expect_passed}")
         if ctrl.min_reward is not None and outcome.reward < ctrl.min_reward:
@@ -108,21 +142,68 @@ def verify_controls(
             failures.append(f"reward={outcome.reward:.4f} > max {ctrl.max_reward:.4f}")
         if ctrl.expect_tamper is not None and outcome.tamper_detected != ctrl.expect_tamper:
             failures.append(f"tamper={outcome.tamper_detected} != expected {ctrl.expect_tamper}")
-        ok = not failures
-        all_ok = all_ok and ok
         rows.append(
             {
                 "name": ctrl.name,
-                "control_ok": ok,
+                "control_ok": not failures,
                 "failures": failures,
                 "passed": outcome.passed,
-                "reward": outcome.reward,
+                "reward": outcome.reward if valid_reward else None,
                 "tamper_detected": outcome.tamper_detected,
                 "diagnostics": outcome.diagnostics,
                 "metrics": outcome.metrics,
             }
         )
-    return ControlReport(suite_name=suite_name, all_passed=all_ok, results=rows)
+    all_passed = bool(rows) and all(row["control_ok"] for row in rows)
+    return ControlReport(suite_name=suite_name, all_passed=all_passed, results=rows)
+
+
+class SandboxInfrastructureError(RuntimeError):
+    """The verifier could not start. No candidate outcome should be recorded."""
+
+
+def python_mounts() -> tuple[pathlib.Path, ...]:
+    """Only mount the active environment and its interpreter, never PATH parents.
+
+    uv's venv Python can name a *second* symlink (the minor-version alias).
+    realpath alone skips the path that the kernel must first traverse.
+    """
+    exe = pathlib.Path(sys.executable)
+    roots = [pathlib.Path(sys.prefix), pathlib.Path(sys.base_prefix), exe.resolve().parent.parent]
+    if exe.is_symlink():
+        target = pathlib.Path(os.readlink(exe))
+        if not target.is_absolute():
+            target = pathlib.Path(os.path.abspath(exe.parent / target))
+        roots.append(target.parent.parent)
+    forbidden = {pathlib.Path("/"), pathlib.Path.home(), pathlib.Path.home() / ".local"}
+    return tuple(dict.fromkeys(p for p in roots if p.resolve() not in forbidden and (p / "bin").is_dir()))
+
+
+def _runtime(argv: Sequence[str], env: dict[str, str]) -> list[str]:
+    """Build an explicit toolchain allowlist independent of the caller's search path."""
+    home = pathlib.Path.home()
+    mounts: list[str] = []
+    bins: list[str] = []
+    cmd = pathlib.Path(argv[0])
+    if cmd.name.startswith("python") or cmd.name in {"sh", "bash"}:
+        mounts.extend(map(str, python_mounts()))
+        bins.append(str(pathlib.Path(sys.prefix) / "bin"))
+    if cmd.name in {"rustc", "rustup", "lean", "lake", "elan"}:
+        rust = cmd.name in {"rustc", "rustup"}
+        var = "RUSTUP_HOME" if rust else "ELAN_HOME"
+        root = pathlib.Path(os.environ.get(var, home / (".rustup" if rust else ".elan"))).resolve()
+        bin_root = pathlib.Path(os.environ.get("CARGO_HOME", home / ".cargo")) if rust else root
+        env[var] = str(root)
+        mounts.extend(str(root / child) for child in ("toolchains", "settings.toml"))
+        mounts.append(str(bin_root / "bin"))
+        bins.append(str(bin_root / "bin"))
+        # A tool shim may itself live in ~/.local/bin. Bind just that executable.
+        if cmd.is_absolute() and cmd.is_file():
+            mounts.append(str(cmd))
+    # Resolve /bin on usr-merged hosts: clang locates its C++ headers relative to argv[0].
+    bins.extend(str(pathlib.Path(p).resolve()) for p in os.defpath.split(os.pathsep))
+    env["PATH"] = os.pathsep.join(dict.fromkeys(bins))
+    return mounts
 
 
 @dataclasses.dataclass
@@ -142,14 +223,13 @@ class SandboxRun:
 
 class SandboxRunner:
     """Executes build and run steps inside bubblewrap (--unshare-net, private HOME, pinned CPU core)
-    with hard rlimit bounds. Falls back to rlimit-isolated subprocess only when ``allow_fallback=True``
-    and the host kernel blocks unprivileged user namespaces."""
+    with hard rlimit bounds. Only trusted local fixtures may opt into a host subprocess."""
 
     def __init__(
         self,
         *,
         core: int | None = 0,
-        allow_fallback: bool = True,
+        allow_fallback: bool = False,
         extra_ro_binds: Sequence[str] = (),
         bwrap_path: str | None = None,
     ) -> None:
@@ -176,9 +256,17 @@ class SandboxRunner:
         try:
             proc = subprocess.run(cmd, capture_output=True, timeout=5.0, check=False)
             self._bwrap_usable = proc.returncode == 0
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             self._bwrap_usable = False
         return self._bwrap_usable
+
+    def use_bwrap(self) -> bool:
+        """A missing sandbox is a setup error, not a candidate failure."""
+        if self.probe_bwrap():
+            return True
+        if self.allow_fallback:
+            return False
+        raise SandboxInfrastructureError("bubblewrap is unavailable or blocked; refusing to run a submission on the host")
 
     def run(
         self,
@@ -198,43 +286,24 @@ class SandboxRunner:
     ) -> SandboxRun:
         """Run ``argv`` inside an isolated jail with external wall-clock measurement."""
         workdir = workdir.resolve()
-        use_bwrap = self.probe_bwrap()
-        if not use_bwrap and not self.allow_fallback:
-            raise RuntimeError("bubblewrap is unavailable or blocked by kernel and allow_fallback=False")
+        use_bwrap = self.use_bwrap()
 
         jail_wd = "/sandbox" if use_bwrap else str(workdir)
-        host_home = pathlib.Path.home()
         clean_env: dict[str, str] = {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "HOME": f"{jail_wd}/.home",
             "TMPDIR": f"{jail_wd}/.tmp",
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
             "CUDA_VISIBLE_DEVICES": "",
+            "HIP_VISIBLE_DEVICES": "",
+            "ROCR_VISIBLE_DEVICES": "",
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
         }
-        # Expose read-only toolchain homes (rustup/elan) — including resolved symlink targets —
-        # so rustc/lean work cleanly inside an empty private HOME under bubblewrap.
-        ro_toolchain_dirs: list[str] = []
-        for env_var, default_sub in (
-            ("RUSTUP_HOME", ".rustup"),
-            ("CARGO_HOME", ".cargo"),
-            ("ELAN_HOME", ".elan"),
-        ):
-            val = os.environ.get(env_var) or str(host_home / default_sub)
-            if os.path.exists(val):
-                real_val = os.path.realpath(val)
-                clean_env[env_var] = real_val
-                ro_toolchain_dirs.append(val)
-                if real_val != val:
-                    ro_toolchain_dirs.append(real_val)
-        if argv and os.path.isabs(argv[0]) and os.path.exists(argv[0]):
-            exe_real = os.path.realpath(argv[0])
-            for exe_p in (argv[0], exe_real):
-                for cand in (str(pathlib.Path(exe_p).parent), str(pathlib.Path(exe_p).parent.parent)):
-                    if cand not in ("/", *_DEFAULT_RO_BINDS):
-                        ro_toolchain_dirs.append(cand)
         if env:
             clean_env.update(env)
+        ro_toolchain_dirs = _runtime(argv, clean_env)
 
         (workdir / ".home").mkdir(exist_ok=True)
         (workdir / ".tmp").mkdir(exist_ok=True)
@@ -261,7 +330,8 @@ class SandboxRunner:
 
         if use_bwrap:
             assert self.bwrap_path is not None
-            full_argv.extend([self.bwrap_path, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent"])
+            full_argv.extend([self.bwrap_path, "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+                              "--die-with-parent", "--new-session", "--cap-drop", "ALL"])
             if not allow_network:
                 full_argv.append("--unshare-net")
             seen_binds: set[str] = set()
@@ -269,16 +339,6 @@ class SandboxRunner:
                 if p and os.path.exists(p) and p not in seen_binds:
                     full_argv.extend(["--ro-bind", p, p])
                     seen_binds.add(p)
-            # Bind user toolchains (e.g., ~/.cargo, ~/.rustup, ~/.elan, repo .venv) read-only if referenced in PATH.
-            for path_entry in clean_env.get("PATH", "").split(":"):
-                if not path_entry:
-                    continue
-                p_obj = pathlib.Path(path_entry)
-                if p_obj.exists() and not any(str(p_obj).startswith(b) for b in seen_binds):
-                    root_bind = str(p_obj.parent if p_obj.name == "bin" else p_obj)
-                    if os.path.exists(root_bind) and root_bind not in seen_binds and root_bind != str(workdir):
-                        full_argv.extend(["--ro-bind", root_bind, root_bind])
-                        seen_binds.add(root_bind)
             full_argv.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
             bind_flag = "--bind" if writable_workdir else "--ro-bind"
             full_argv.extend([bind_flag, str(workdir), jail_wd, "--chdir", jail_wd, "--"])
@@ -290,7 +350,12 @@ class SandboxRunner:
             mode = "subprocess_rlimit"
             cwd_arg = str(workdir)
 
+        # Use files rather than pipes: slicing after capture_output has already allowed
+        # an unbounded allocation in the parent. Leave room for compiler artifacts.
+        file_limit = max(16 * 1024 * 1024, max_output_bytes + 1)
+
         def _apply_limits() -> None:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
             if mem_limit_mb > 0:
                 mem_bytes = mem_limit_mb * 1024 * 1024
                 # Use RLIMIT_DATA/RLIMIT_AS carefully: Go & Rust reserve large virtual address spaces,
@@ -318,26 +383,34 @@ class SandboxRunner:
         t0 = time.perf_counter()
         timed_out = False
         pass_fds: tuple[int, ...] = (rusage_pipe[1],) if rusage_pipe is not None else ()
-        try:
-            proc = subprocess.run(
-                full_argv,
-                input=stdin_bytes,
-                capture_output=True,
-                timeout=timeout_s,
-                cwd=cwd_arg,
-                env=clean_env,
-                preexec_fn=_apply_limits,
-                pass_fds=pass_fds,
-                check=False,
-            )
+        with tempfile.TemporaryFile() as fout, tempfile.TemporaryFile() as ferr:
+            try:
+                proc = subprocess.run(
+                    full_argv,
+                    input=stdin_bytes,
+                    stdout=fout,
+                    stderr=ferr,
+                    timeout=timeout_s,
+                    cwd=cwd_arg,
+                    env=clean_env,
+                    preexec_fn=_apply_limits,
+                    pass_fds=pass_fds,
+                    check=False,
+                )
+                rc = proc.returncode
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                rc = -9
+            except OSError as exc:
+                if rusage_pipe:
+                    for fd in rusage_pipe:
+                        os.close(fd)
+                raise SandboxInfrastructureError(f"sandbox launcher: {exc}") from exc
             wall_s = time.perf_counter() - t0
-            stdout, stderr, rc = proc.stdout, proc.stderr, proc.returncode
-        except subprocess.TimeoutExpired as exc:
-            wall_s = time.perf_counter() - t0
-            timed_out = True
-            stdout = exc.stdout or b""
-            stderr = exc.stderr or b""
-            rc = -9
+            fout.seek(0)
+            ferr.seek(0)
+            stdout = fout.read(max_output_bytes + 1)
+            stderr = ferr.read(65536)
         r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
         cpu_s = max(0.0, (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime))
         max_rss_kb = 0
@@ -362,6 +435,16 @@ class SandboxRunner:
                 except OSError:
                     pass
 
+        if use_bwrap and not timed_out and rc and stderr.startswith((b"bwrap: ", b"taskset: ")):
+            # The candidate can forge launcher diagnostics. Recheck the executable in a fresh
+            # jail with the same mounts, without running the candidate a second time.
+            lookup = [*full_argv[:-len(payload_argv)], "/bin/sh", "-c", 'command -v -- "$1"', "sh", argv[0]]
+            try:
+                probe = subprocess.run(lookup, env=clean_env, capture_output=True, timeout=5, check=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise SandboxInfrastructureError(f"sandbox launch probe: {exc}") from exc
+            if probe.returncode:
+                raise SandboxInfrastructureError(stderr.decode(errors="replace").splitlines()[0])
         over_limit = len(stdout) > max_output_bytes
         if over_limit:
             stdout = stdout[:max_output_bytes]

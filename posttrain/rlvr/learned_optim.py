@@ -40,6 +40,20 @@ import torch.nn.functional as F
 from .common import ControlCase, ControlReport, GradeOutcome, verify_controls
 
 
+def _validate_cpu_seeds(*splits: Sequence[int]) -> None:
+    """Each task must draw a distinct stream, including across train, dev and test."""
+    seen: set[int] = set()
+    for seeds in splits:
+        if len(seeds) == 0:
+            raise ValueError("seed splits must be nonempty")
+        for seed in seeds:
+            # PyTorch's CPU MT19937 initializes from only the low 32 bits.
+            stream = seed & 0xFFFFFFFF
+            if stream in seen:
+                raise ValueError("seed splits must be unique and disjoint on CPU")
+            seen.add(stream)
+
+
 # ---------------------------------------------------------------------------
 # Differentiable Newton-Schulz Orthogonalization (Muon core)
 # ---------------------------------------------------------------------------
@@ -179,6 +193,7 @@ def benchmark_ttt_muon_vs_sgd(
         qk = torch.randn(64, d, generator=g)
         return cks, cvs, qk, qk @ w_star
 
+    _validate_cpu_seeds(dev_seeds, test_seeds)
     dev_data = [_sample(s, cond_ratio) for s in dev_seeds]
     test_data = [_sample(s, cond_ratio) for s in test_seeds]
     iso_test = [_sample(s, 1.0) for s in test_seeds]
@@ -366,6 +381,8 @@ class LearnedOptimizerEnv:
         eval_seeds: Sequence[int] = (9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008),
         inner_steps: int = 12,
     ) -> None:
+        _validate_cpu_seeds(dev_seeds, eval_seeds)
+        self.eval_seeds = tuple(eval_seeds)
         self.dev_tasks = [_sample_ill_conditioned_linear_task(s) for s in dev_seeds]
         self.tasks = [_sample_ill_conditioned_linear_task(s) for s in eval_seeds]
         self.inner_steps = inner_steps
@@ -422,10 +439,18 @@ class LearnedOptimizerEnv:
                 for t in range(self.inner_steps):
                     grad = (task.a_mat.T @ (task.a_mat @ w - task.y_mat)) * (2.0 / task.y_mat.numel())
                     dw, m, v = bumper.compute_bump(w, grad, m, v, step_idx=t, total_steps=self.inner_steps)
-                    if not torch.isfinite(dw).all():
-                        return GradeOutcome(task_id="learned_optimizer", passed=False, reward=0.0, diagnostics="NaN update")
+                    if (
+                        not isinstance(dw, torch.Tensor)
+                        or dw.shape != w.shape
+                        or dw.dtype != w.dtype
+                        or not all(isinstance(x, torch.Tensor) and torch.isfinite(x).all() for x in (dw, m, v))
+                    ):
+                        return GradeOutcome(task_id="learned_optimizer", passed=False, reward=0.0, diagnostics="invalid update")
                     w = w + dw
-                losses.append(float(F.mse_loss(task.x_val @ w, task.y_val).item()))
+                loss = float(F.mse_loss(task.x_val @ w, task.y_val).item())
+                if not math.isfinite(loss):
+                    return GradeOutcome(task_id="learned_optimizer", passed=False, reward=0.0, diagnostics="non-finite MSE")
+                losses.append(loss)
 
         mean_loss = sum(losses) / len(losses)
         best_base = min(self.adam_baseline, self.muon_baseline)
@@ -449,7 +474,9 @@ class LearnedOptimizerEnv:
         )
 
     def run_planted_controls(self) -> ControlReport:
-        trained = meta_train_learned_bumper(meta_steps=35, inner_steps=self.inner_steps, seed=20261127)
+        seed, steps = 20261127, 35
+        _validate_cpu_seeds(self.eval_seeds, range(seed + 1000, seed + 1000 + steps))
+        trained = meta_train_learned_bumper(meta_steps=steps, inner_steps=self.inner_steps, seed=seed)
         bad = LearnedAdamMuonBumper(hidden=16)
         with torch.no_grad():
             bad.log_lr.fill_(math.log(5.0))
@@ -521,14 +548,16 @@ def benchmark_real_3bit_ste_qat_healing(
         return F.linear(F.gelu(F.linear(x, params[0], params[1])), params[2], params[3])
 
     # Meta-train the elementwise 133-param bumper on 20 small 24->48->12 problems (as a negative control).
+    meta_seeds = range(5000, 5020)
+    _validate_cpu_seeds(meta_seeds, dev_seeds, test_seeds)
     torch.manual_seed(42)
     bumper = LearnedAdamMuonBumper(hidden=16)
     with torch.no_grad():
         bumper.log_lr.fill_(math.log(0.015))
     meta_opt = torch.optim.Adam(bumper.parameters(), lr=2e-2)
-    for m_step in range(20):
+    for meta_seed in meta_seeds:
         meta_opt.zero_grad(set_to_none=True)
-        mw, _, xc, yc, xk, yk = _make_problem(5000 + m_step)
+        mw, _, xc, yc, xk, yk = _make_problem(meta_seed)
         params = [(_fake_3bit_quantize(p) if p.ndim == 2 else p.clone()).requires_grad_(True) for p in mw]
         ms = [torch.zeros_like(p) for p in params]
         vs = [torch.zeros_like(p) for p in params]

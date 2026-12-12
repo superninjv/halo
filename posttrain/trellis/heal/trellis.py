@@ -2974,15 +2974,17 @@ def _viterbi_search_weighted_gpu(
     weights: torch.Tensor,  # [R, C] fp32 on CUDA
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """GPU Triton Fisher-weighted Viterbi over COMMIT_COLUMNS=128 blocks (no overlap)."""
-    from cut.vllm_kernels import trellis_viterbi_block
+    from cut.vllm_kernels import trellis_pick_choice, trellis_viterbi_block
 
     count, columns = rows.shape
     device = rows.device
     commit = cut_trellis.COMMIT_COLUMNS
     scale_bins = (cut_trellis.ERROR_BINS - 1) / (2.0 * cut_trellis.ERROR_RANGE)
-    if not torch.isfinite(rows).all():
-        raise ValueError("viterbi_search_weighted received non-finite rows (NaN/Inf would cast to INT32_MIN in Triton)")
-    if not torch.isfinite(weights).all() or (weights < 0).any():
+    # Single fused GPU finiteness/sign guard (1 sync instead of 3 separate syncs per chunk!).
+    bad_inputs = (~torch.isfinite(rows)).any() | (~torch.isfinite(weights)).any() | (weights < 0).any()
+    if bool(bad_inputs.item()):
+        if not torch.isfinite(rows).all():
+            raise ValueError("viterbi_search_weighted received non-finite rows (NaN/Inf would cast to INT32_MIN in Triton)")
         raise ValueError("viterbi_search_weighted received invalid (non-finite or negative) weights")
     error_of_c = trellis.error_of.contiguous()
     windows = torch.empty((count, columns), dtype=torch.int64, device=device)
@@ -3013,7 +3015,8 @@ def _viterbi_search_weighted_gpu(
             init_from_end=(first > 0),
             state_bits=trellis.state_bits,
         )
-        choice[:, block] = (rows[:, block, None] - trellis.table[windows[:, block]]).abs().argmin(-1)
+    # Single fused register-level choice pass over the full [R, C] (eliminates 18 x 302 MB FP32 broadcast allocs!).
+    trellis_pick_choice(rows, windows, trellis.table, out=choice)
     return windows, choice
 
 
@@ -3047,6 +3050,42 @@ def _viterbi_search_weighted_cpu(
         cost = torch.full_like(cost, float("inf"))
         cost[every_row, end_state] = 0.0
     return windows, choice
+
+
+def nearest_lut_intervals(flat_table: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Closed nearest-level cells, indexed by the unsorted LUT code (duplicates share a cell)."""
+    levels = flat_table.sort().values
+    def boundary(neighbor, lower):
+        # Round the exact midpoint *inward* to a representable float target. FastTwoSum
+        # also handles widely separated exponents where even the double sum loses bits.
+        a, b = flat_table.double() * 0.5, neighbor.double() * 0.5
+        big, small = torch.where(a.abs() >= b.abs(), a, b), torch.where(a.abs() >= b.abs(), b, a)
+        mid = big + small
+        residual = small - (mid - big)
+        cut = mid.float()
+        outside = (cut.double() < mid) if lower else (cut.double() > mid)
+        outside |= (cut.double() == mid) & ((residual > 0) if lower else (residual < 0))
+        infinity = torch.full_like(cut, float("inf") if lower else -float("inf"))
+        cut = torch.where(outside, torch.nextafter(cut, infinity), cut)
+        # No competitor beyond the minimum / maximum LUT entry.
+        return torch.where(neighbor == flat_table, -infinity, cut)
+
+    left = (torch.searchsorted(levels, flat_table) - 1).clamp_min(0)
+    right = torch.searchsorted(levels, flat_table, right=True).clamp_max(levels.numel() - 1)
+    return boundary(levels[left], True), boundary(levels[right], False)
+
+
+def certified_nearest_rows(
+    target: torch.Tensor, old_code: torch.Tensor, intervals: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor | None,
+) -> torch.Tensor:
+    """Finite inputs, nonnegative weights: no admissible path can strictly improve these rows."""
+    code = old_code.int()
+    lower, upper = intervals
+    nearest = (lower[code] <= target) & (target <= upper[code])
+    if weights is not None:
+        nearest |= weights == 0
+    return nearest.all(dim=-1)
 
 
 @torch.no_grad()
@@ -3094,6 +3133,7 @@ class TrellisBucket(nn.Module):
         offload_gpu_grad_accum: bool | None = None,
         offload_use_cpp: bool = False,
         offload_host_owner: bool = True,
+        external_code_opt: bool = False,
         per_part_table: bool = False,
         train_table: bool = True,
         device: torch.device | str = "cpu",
@@ -3124,7 +3164,7 @@ class TrellisBucket(nn.Module):
         else:
             self.register_parameter("local_table", None)
 
-        if self.cache_indices or (train_codes and not self.offload_u_lat):
+        if self.cache_indices or (train_codes and not self.offload_u_lat and not external_code_opt):
             z = unpack_planes_to_flat_index(self.start_state, planes_dev, self.columns)
         else:
             z = None
@@ -3135,7 +3175,13 @@ class TrellisBucket(nn.Module):
         else:
             self.flat_z = None
 
-        if train_codes and self.offload_u_lat:
+        if train_codes and external_code_opt:
+            # GPU-resident external code optimizer (e.g. EP2GPUShardedTrellisOptimizer) owns delta_u/m/sv directly:
+            # allocate ZERO CPU offload state and ZERO FP32 u_lat, keeping only the 4-byte autograd anchor.
+            self.register_parameter("u_lat", None)
+            self.offload_state = None
+            self._offload_grad_anchor = nn.Parameter(torch.zeros(1, dtype=torch.float32, device=dev), requires_grad=True)
+        elif train_codes and self.offload_u_lat:
             self.register_parameter("u_lat", None)
             if offload_use_cpp:
                 from heal.cpu_offload import HostBucketState
@@ -3212,6 +3258,7 @@ class TrellisBucket(nn.Module):
             or self.scale.requires_grad
             or (self.u_lat is not None and self.u_lat.requires_grad)
             or (self.offload_state is not None and self.offload_state.enabled)
+            or (self._offload_grad_anchor is not None and self._offload_grad_anchor.requires_grad)
         )
 
     def decode(
@@ -3577,6 +3624,7 @@ class TrellisMoEPart(nn.Module):
         offload_gpu_grad_accum: bool | None = None,
         offload_use_cpp: bool = False,
         offload_host_owner: bool = True,
+        external_code_opt: bool = False,
         per_part_table: bool = False,
         train_table: bool = True,
         device: torch.device | str = "cpu",
@@ -3653,6 +3701,7 @@ class TrellisMoEPart(nn.Module):
                 offload_gpu_grad_accum=offload_gpu_grad_accum,
                 offload_use_cpp=offload_use_cpp,
                 offload_host_owner=offload_host_owner,
+                external_code_opt=external_code_opt,
                 per_part_table=per_part_table,
                 train_table=train_table,
                 device=device,
@@ -3676,6 +3725,7 @@ class TrellisMoEPart(nn.Module):
         self._step_cached_raw: torch.Tensor | None = None
         self._step_cached_bf16: torch.Tensor | None = None
         self._step_cached_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._step_cached_deepgemm: tuple[torch.Tensor, torch.Tensor] | None = None
         self._deferred_dw_enabled: bool = False
         self._deferred_dw: torch.Tensor | None = None
         self._has_deferred_dw: bool = False
@@ -3686,6 +3736,11 @@ class TrellisMoEPart(nn.Module):
         self._step_cached_raw = None
         self._step_cached_bf16 = None
         self._step_cached_fp8 = None
+        self._step_cached_deepgemm = None
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        self.clear_step_cache()
+        super()._load_from_state_dict(*args, **kwargs)
 
     @torch.no_grad()
     def enable_deferred_dw(self, enabled: bool = True) -> None:
@@ -3867,6 +3922,22 @@ class TrellisMoEPart(nn.Module):
         if use_step_cache:
             self._step_cached_fp8 = res
         return res
+
+    @torch.no_grad()
+    def decode_deepgemm(self, table_bank: TrellisTableBank) -> tuple[torch.Tensor, torch.Tensor]:
+        """Share one 128x128-scaled [expert, out, in] bank across NT, NN and step visits."""
+        from b200.deepgemm import MOE_ALIGNMENT, pack_trellis_bucket, pack_weight_into, weight_buffers
+
+        if self._step_cached_deepgemm is None:
+            device = next(iter(self.buckets.values())).scale.device
+            out = weight_buffers(device, self.num_local_experts, self.rows, self.columns, MOE_ALIGNMENT)
+            if device.type == "cuda":
+                for bucket in self.buckets.values():
+                    pack_trellis_bucket(bucket, table_bank, out)
+            else:
+                pack_weight_into(self.decode_bf16(table_bank), out)
+            self._step_cached_deepgemm = out
+        return self._step_cached_deepgemm
 
     def effective_weight(
         self,

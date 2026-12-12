@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -340,6 +341,21 @@ def _eval_pre_attn_slice(
     )
 
 
+_ACTIVE_CPU_GRAD_SINK: ContextVar[dict[int, torch.Tensor | None] | None] = ContextVar(
+    "_ACTIVE_CPU_GRAD_SINK", default=None
+)
+
+
+@contextmanager
+def _use_cpu_grad_sink(sink: dict[int, torch.Tensor | None] | None):
+    """Route `_ChunkedPreAttnFn`/`_ChunkedPreMlpFn` CPU source grads into one shared buffer (no 2x host peak)."""
+    tok = _ACTIVE_CPU_GRAD_SINK.set(sink)
+    try:
+        yield sink
+    finally:
+        _ACTIVE_CPU_GRAD_SINK.reset(tok)
+
+
 class _ChunkedPreAttnFn(torch.autograd.Function):
     """Exact 1M-bounded `depth_mix + loop_messages + message_gate + rms_norm` (0.6 GiB vs 63 GiB!)."""
 
@@ -394,6 +410,7 @@ class _ChunkedPreAttnFn(torch.autograd.Function):
             *(c if c is not None else empty_t for c in ctrls),
         ]
         ctx.save_for_backward(*opt_tensors, *sources)
+        ctx.src_ids = tuple(id(s) for s in sources)
         ctx.meta = (
             bool(is_sliding),
             float(eps),
@@ -433,7 +450,22 @@ class _ChunkedPreAttnFn(torch.autograd.Function):
         need_p = [(idx, p) for idx, p in param_list if p is not None and ctx.needs_input_grad[idx]]
         acc_p = {idx: torch.zeros_like(p, dtype=torch.float32) for idx, p in need_p}
         need_s = [i for i in range(len(sources)) if ctx.needs_input_grad[19 + i]]
-        acc_s = {i: torch.empty_like(sources[i]) for i in need_s}
+        sink = _ACTIVE_CPU_GRAD_SINK.get()
+        src_ids: tuple[int, ...] = getattr(ctx, "src_ids", ())
+        acc_s: dict[int, torch.Tensor] = {}
+        sink_s: dict[int, tuple[torch.Tensor, bool]] = {}
+        for i in need_s:
+            sid = src_ids[i] if i < len(src_ids) else -1
+            if sink is not None and sid in sink:
+                existing = sink[sid]
+                if existing is None:
+                    buf = torch.empty_like(sources[i])
+                    sink[sid] = buf
+                    sink_s[i] = (buf, True)
+                else:
+                    sink_s[i] = (existing, False)
+            else:
+                acc_s[i] = torch.empty_like(sources[i])
 
         dev = attn_query.device
         for t0 in range(0, t, chunk):
@@ -455,7 +487,7 @@ class _ChunkedPreAttnFn(torch.autograd.Function):
                 s_chunks: list[torch.Tensor] = []
                 for i, s in enumerate(sources):
                     sc_raw = s[t0:t1].detach().to(dev, non_blocking=True) if s.device != dev else s[t0:t1].detach()
-                    if i in acc_s:
+                    if i in acc_s or i in sink_s:
                         sc = sc_raw.requires_grad_(True)
                         targets.append(sc)
                         t_tags.append(("s", i))
@@ -482,18 +514,31 @@ class _ChunkedPreAttnFn(torch.autograd.Function):
             for (kind, key), g in zip(t_tags, grads):
                 if g is None:
                     if kind == "s":
-                        acc_s[key][t0:t1].zero_()
+                        if key in acc_s:
+                            acc_s[key][t0:t1].zero_()
+                        else:
+                            buf, first_w = sink_s[key]
+                            if first_w:
+                                buf[t0:t1].zero_()
                     continue
                 if kind == "p":
                     acc_p[key].add_(g.float())
-                else:
+                elif key in acc_s:
                     acc_s[key][t0:t1] = g.to(device=acc_s[key].device, dtype=acc_s[key].dtype, non_blocking=False)
+                else:
+                    buf, first_w = sink_s[key]
+                    g_dst = g.to(device=buf.device, dtype=buf.dtype, non_blocking=False)
+                    if first_w:
+                        buf[t0:t1] = g_dst
+                    else:
+                        buf[t0:t1].add_(g_dst)
 
         res: list[torch.Tensor | None] = [None] * (19 + len(sources))
         for idx, p in need_p:
             res[idx] = acc_p[idx].to(p.dtype)  # type: ignore[union-attr]
         for i in need_s:
-            res[19 + i] = acc_s[i]
+            if i in acc_s:
+                res[19 + i] = acc_s[i]
         return tuple(res)
 
 
@@ -555,6 +600,7 @@ class _ChunkedPreMlpFn(torch.autograd.Function):
             m_gw if m_gw is not None else empty_t,
             *sources,
         )
+        ctx.src_ids = tuple(id(s) for s in sources)
         ctx.meta = (float(eps), int(chunk), int(n_cur), int(n_prev), loop_q3 is not None)
         return out
 
@@ -582,7 +628,22 @@ class _ChunkedPreMlpFn(torch.autograd.Function):
         need_p = [(idx, p) for idx, p in param_list if p is not None and ctx.needs_input_grad[idx]]
         acc_p = {idx: torch.zeros_like(p, dtype=torch.float32) for idx, p in need_p}
         need_s = [i for i in range(len(sources)) if ctx.needs_input_grad[10 + i]]
-        acc_s = {i: torch.empty_like(sources[i]) for i in need_s}
+        sink = _ACTIVE_CPU_GRAD_SINK.get()
+        src_ids: tuple[int, ...] = getattr(ctx, "src_ids", ())
+        acc_s: dict[int, torch.Tensor] = {}
+        sink_s: dict[int, tuple[torch.Tensor, bool]] = {}
+        for i in need_s:
+            sid = src_ids[i] if i < len(src_ids) else -1
+            if sink is not None and sid in sink:
+                existing = sink[sid]
+                if existing is None:
+                    buf = torch.empty_like(sources[i])
+                    sink[sid] = buf
+                    sink_s[i] = (buf, True)
+                else:
+                    sink_s[i] = (existing, False)
+            else:
+                acc_s[i] = torch.empty_like(sources[i])
 
         dev = mlp_query.device
         for t0 in range(0, t, chunk):
@@ -604,7 +665,7 @@ class _ChunkedPreMlpFn(torch.autograd.Function):
                 s_chunks: list[torch.Tensor] = []
                 for i, s in enumerate(sources):
                     sc_raw = s[t0:t1].detach().to(dev, non_blocking=True) if s.device != dev else s[t0:t1].detach()
-                    if i in acc_s:
+                    if i in acc_s or i in sink_s:
                         sc = sc_raw.requires_grad_(True)
                         targets.append(sc)
                         t_tags.append(("s", i))
@@ -627,18 +688,31 @@ class _ChunkedPreMlpFn(torch.autograd.Function):
             for (kind, key), g in zip(t_tags, grads):
                 if g is None:
                     if kind == "s":
-                        acc_s[key][t0:t1].zero_()
+                        if key in acc_s:
+                            acc_s[key][t0:t1].zero_()
+                        else:
+                            buf, first_w = sink_s[key]
+                            if first_w:
+                                buf[t0:t1].zero_()
                     continue
                 if kind == "p":
                     acc_p[key].add_(g.float())
-                else:
+                elif key in acc_s:
                     acc_s[key][t0:t1] = g.to(device=acc_s[key].device, dtype=acc_s[key].dtype, non_blocking=False)
+                else:
+                    buf, first_w = sink_s[key]
+                    g_dst = g.to(device=buf.device, dtype=buf.dtype, non_blocking=False)
+                    if first_w:
+                        buf[t0:t1] = g_dst
+                    else:
+                        buf[t0:t1].add_(g_dst)
 
         res: list[torch.Tensor | None] = [None] * (10 + len(sources))
         for idx, p in need_p:
             res[idx] = acc_p[idx].to(p.dtype)  # type: ignore[union-attr]
         for i in need_s:
-            res[10 + i] = acc_s[i]
+            if i in acc_s:
+                res[10 + i] = acc_s[i]
         return tuple(res)
 
 
@@ -1146,6 +1220,19 @@ class _ChunkedLongSeqQAttnOutFn(torch.autograd.Function):
         )
 
 
+def apply_router_mask(
+    parameter: nn.Parameter, layer: int, router_mask: tuple[tuple[int, int], ...]
+) -> None:
+    """Zero selected expert rows on each backward. Use zero decay and fresh optimizer state for locked rows."""
+    rows = sorted({expert for lidx, expert in router_mask if lidx == layer})
+    if not rows:
+        return
+    if rows[0] < 0 or rows[-1] >= parameter.shape[0]:
+        raise ValueError(f"Router mask for layer {layer} exceeds {parameter.shape[0]} experts: {rows}")
+    index = torch.tensor(rows, device=parameter.device, dtype=torch.long)
+    parameter.register_hook(lambda grad: grad.index_fill(0, index.to(grad.device), 0.0))
+
+
 def _route_moe_chunk(
     x_c: torch.Tensor,
     gate_weight: torch.Tensor,
@@ -1155,11 +1242,11 @@ def _route_moe_chunk(
     route_scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     tc = x_c.shape[0]
+    # Frozen routers also stop the routing contribution to dx, as in QAH.
+    router_input = x_c if gate_weight.requires_grad else x_c.detach()
+    scores = torch.sigmoid(F.linear(router_input.float(), gate_weight))
     with torch.no_grad():
-        scores = torch.sigmoid(F.linear(x_c.detach().float(), gate_weight))
         chosen = torch.topk(scores + gate_bias, topk, dim=-1).indices
-        rw = scores.gather(1, chosen)
-        rw = (rw / (rw.sum(dim=-1, keepdim=True) + ROUTER_WEIGHT_SUM_EPSILON)) * route_scale
         flat_chosen = chosen.reshape(-1)
         # Narrow sort key (`uint8` for E<=255, `int16` for E<=32767) cuts CUB radix passes 4-8x vs int64!
         sort_key = (
@@ -1175,6 +1262,8 @@ def _route_moe_chunk(
         inv_perm = torch.empty_like(perm)
         inv_perm.scatter_(0, perm.long(), torch.arange(tc * topk, dtype=torch.int32, device=x_c.device))
         inv_2d = inv_perm.view(tc, topk)
+    rw = scores.gather(1, chosen)
+    rw = (rw / (rw.sum(dim=-1, keepdim=True) + ROUTER_WEIGHT_SUM_EPSILON)) * route_scale
     return perm, offsets, inv_perm, inv_2d, rw
 
 
@@ -1379,7 +1468,9 @@ class _ChunkedMoEFn(torch.autograd.Function):
         mlp_normed, w_gu, w_dn, gate_weight, gate_bias = ctx.saved_tensors
         topk, num_exp, route_scale, gate_cap, up_cap, chunk_tokens = ctx.meta
         t = mlp_normed.shape[0]
-        need_x, need_wgu, need_wdn = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        need_x, need_wgu, need_wdn, need_gate = ctx.needs_input_grad[:4]
+        gate = gate_weight.detach().requires_grad_(need_gate)
+        dgate = torch.zeros_like(gate) if need_gate else None
         dx = torch.empty_like(mlp_normed) if need_x else None
         dw_gu = torch.zeros_like(w_gu, dtype=torch.float32) if need_wgu else None
         dw_dn = torch.zeros_like(w_dn, dtype=torch.float32) if need_wdn else None
@@ -1390,7 +1481,7 @@ class _ChunkedMoEFn(torch.autograd.Function):
                 xc = mlp_normed[t0:t1].detach().requires_grad_(need_x)
                 wgu_c = w_gu.detach().requires_grad_(need_wgu)
                 wdn_c = w_dn.detach().requires_grad_(need_wdn)
-                yc = _run_moe_chunk(xc, wgu_c, wdn_c, gate_weight, gate_bias, topk, num_exp, route_scale, gate_cap, up_cap)
+                yc = _run_moe_chunk(xc, wgu_c, wdn_c, gate, gate_bias, topk, num_exp, route_scale, gate_cap, up_cap)
                 targets: list[torch.Tensor] = []
                 if need_x:
                     targets.append(xc)
@@ -1398,6 +1489,8 @@ class _ChunkedMoEFn(torch.autograd.Function):
                     targets.append(wgu_c)
                 if need_wdn:
                     targets.append(wdn_c)
+                if need_gate:
+                    targets.append(gate)
                 grads = torch.autograd.grad(yc, targets, dout[t0:t1].contiguous()) if targets else ()
             gi = 0
             if need_x:
@@ -1412,12 +1505,14 @@ class _ChunkedMoEFn(torch.autograd.Function):
                 assert dw_dn is not None
                 dw_dn.add_(grads[gi].float())
                 gi += 1
+            if dgate is not None:
+                dgate.add_(grads[gi])
 
         return (
             dx,
             dw_gu.to(w_gu.dtype) if dw_gu is not None else None,
             dw_dn.to(w_dn.dtype) if dw_dn is not None else None,
-            None,
+            dgate,
             None,
             None,
             None,
@@ -1447,6 +1542,9 @@ class StandaloneInklingLayer(nn.Module):
         train_controllers: bool = False,
         train_sconv: bool = False,
         train_queries: bool = False,
+        train_router: bool = False,
+        train_router_bias: bool = False,
+        router_mask: tuple[tuple[int, int], ...] = (),
         offload_u_lat: bool = False,
         offload_precision: str = "int16",
         offload_gpu_grad_accum: bool = True,
@@ -1568,9 +1666,15 @@ class StandaloneInklingLayer(nn.Module):
                 self.register_buffer(f"{c}_input_norm", _buf(p + f"{c}_input_norm.weight", torch.float32), persistent=False)
         self.register_buffer("mlp_norm", _buf(p + "mlp_norm.weight", torch.float32), persistent=False)
 
-        # Router (frozen FP32 in QAH; easily switchable to nn.Parameter for RL).
-        self.register_buffer("gate_weight", _buf(gp + "weight", torch.float32), persistent=False)
-        self.register_buffer("gate_bias", _buf(gp + "bias", torch.float32), persistent=False)
+        # Bias affects discrete selection only; exposing it requires a separate loss to get a gradient.
+        for name, train in (("weight", train_router), ("bias", train_router_bias)):
+            value = _buf(gp + name, torch.float32)
+            if train and not is_teacher:
+                parameter = nn.Parameter(value.clone())
+                apply_router_mask(parameter, self.layer_idx, router_mask)
+                self.register_parameter(f"gate_{name}", parameter)
+            else:
+                self.register_buffer(f"gate_{name}", value, persistent=False)
 
         # Tier-1 trainable continuous params: post-attn/mlp sconv, AttnRes queries, loop controllers!
         self.attn_sconv = nn.Parameter(
@@ -1990,7 +2094,7 @@ class StandaloneInklingLayer(nn.Module):
             w_gu,
             w_dn,
             self.gate_weight,
-            self.gate_bias,
+            self.gate_bias.detach(),
             topk,
             num_exp,
             cfg.route_scale,
@@ -2455,6 +2559,9 @@ class StandaloneInklingStage(nn.Module):
         train_controllers: bool = True,
         train_sconv: bool = True,
         train_queries: bool = True,
+        train_router: bool = False,
+        train_router_bias: bool = False,
+        router_mask: tuple[tuple[int, int], ...] = (),
         offload_u_lat: bool = True,
         offload_precision: str = "int16",
         offload_gpu_grad_accum: bool = True,
@@ -2467,6 +2574,8 @@ class StandaloneInklingStage(nn.Module):
         fp8_weight_cache: str = "auto",
         bf16_weight_cache: str = "auto",
         kv_quant_cfg: TurboQuantKVConfig | None = None,
+        verified_config: TextConfig | None = None,
+        verified_ckpt_path: Path | None = None,
     ) -> None:
         super().__init__()
         if num_stages not in (1, 2):
@@ -2475,7 +2584,10 @@ class StandaloneInklingStage(nn.Module):
             raise ValueError(f"invalid stage_id={stage_id} for num_stages={num_stages}")
 
         self.shipped_dir = Path(shipped_dir)
-        self.config = read_text_config(self.shipped_dir)
+        self.config = verified_config if verified_config is not None else read_text_config(self.shipped_dir)
+        for layer, expert in router_mask:
+            if not (0 <= layer < self.config.num_layers and 0 <= expert < self.config.experts):
+                raise ValueError(f"Router mask entry {(layer, expert)} is outside the configured layers and experts")
         self.stage_id = int(stage_id)
         self.num_stages = int(num_stages)
         self.is_first = self.stage_id == 0
@@ -2584,7 +2696,8 @@ class StandaloneInklingStage(nn.Module):
         # Load only needed dense weights + (if teacher) packed NVFP4/MXFP8 expert tensors from shipped ckpt.
         raw_weights: dict[str, torch.Tensor] = {}
         packed_experts: dict[int, dict[str, torch.Tensor]] = {l: {} for l in self.layer_ids}
-        with safe_open(self.shipped_dir / CHECKPOINT_FILE, framework="pt", device="cpu") as sf:
+        ckpt_open_path = Path(verified_ckpt_path) if verified_ckpt_path is not None else (self.shipped_dir / CHECKPOINT_FILE)
+        with safe_open(ckpt_open_path, framework="pt", device="cpu") as sf:
             for key in sf.keys():
                 if not key.startswith(TEXT_PREFIX):
                     continue
@@ -2753,6 +2866,9 @@ class StandaloneInklingStage(nn.Module):
                 train_controllers=train_controllers,
                 train_sconv=train_sconv,
                 train_queries=train_queries,
+                train_router=train_router,
+                train_router_bias=train_router_bias,
+                router_mask=router_mask,
                 offload_u_lat=offload_u_lat,
                 offload_precision=offload_precision,
                 offload_gpu_grad_accum=offload_gpu_grad_accum,
@@ -3003,7 +3119,7 @@ class StandaloneInklingStage(nn.Module):
             return h_out
 
         if self.save_ac_on_cpu:
-            extra_p: list[torch.Tensor] = [p for p in layer.parameters() if p.requires_grad]
+            extra_p: list[torch.Tensor] = [p for p in layer.parameters() if p.requires_grad and p is not layer.gate_bias]
             if self.table_bank is not None:
                 extra_p.extend(p for p in self.table_bank.parameters() if p.requires_grad)
             if has_prev:
@@ -3214,6 +3330,7 @@ class StandaloneInklingStage(nn.Module):
         lr_controllers: float = 2.0e-5,
         lr_sconv: float = 2.0e-5,
         lr_queries: float = 3.0e-5,
+        lr_router: float = 2.0e-5,
     ) -> list[dict[str, Any]]:
         groups: list[dict[str, Any]] = []
         seen: set[int] = set()
@@ -3242,7 +3359,7 @@ class StandaloneInklingStage(nn.Module):
             if tbl_p:
                 groups.append({"params": tbl_p, "lr": float(lr_table), "weight_decay": 0.0, "name": "trellis_tables"})
 
-        ctrls, sconvs, queries = [], [], []
+        ctrls, sconvs, queries, routers = [], [], [], []
         for name, p in self.named_parameters():
             if not p.requires_grad or id(p) in seen or name.endswith("._offload_grad_anchor"):
                 continue
@@ -3253,12 +3370,16 @@ class StandaloneInklingStage(nn.Module):
                 sconvs.append(p)
             elif "query" in name or "queries" in name:
                 queries.append(p)
+            elif name.endswith((".gate_weight", ".gate_bias")):
+                routers.append(p)
         if ctrls:
             groups.append({"params": ctrls, "lr": float(lr_controllers), "weight_decay": 0.0, "name": "controllers"})
         if sconvs:
             groups.append({"params": sconvs, "lr": float(lr_sconv), "weight_decay": 0.0, "name": "sconv"})
         if queries:
             groups.append({"params": queries, "lr": float(lr_queries), "weight_decay": 0.0, "name": "queries"})
+        if routers:
+            groups.append({"params": routers, "lr": float(lr_router), "weight_decay": 0.0, "name": "router"})
         return groups
 
     def build_l2_anchors(self, weights: dict[str, float]) -> list[tuple[nn.Parameter, torch.Tensor, float]]:
@@ -3293,6 +3414,11 @@ class StandaloneInklingStage(nn.Module):
         m: dict[str, str] = {}
         for lidx in self.layer_ids:
             p = f"layers.{lidx}."
+            layer = self.layers[str(lidx)]
+            if isinstance(layer.gate_weight, nn.Parameter):
+                m[f"{p}gate_weight"] = f"{p}mlp.gate.weight"
+            if isinstance(layer.gate_bias, nn.Parameter):
+                m[f"{p}gate_bias"] = f"{p}mlp.gate.bias"
             m[f"layers.{lidx}.attn_sconv"] = f"{p}attn_sconv.weight"
             m[f"layers.{lidx}.mlp_sconv"] = f"{p}mlp_sconv.weight"
             if lidx > 0:

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import dataclasses
 import pathlib
+import random
 import re
 import shutil
 import sys
@@ -38,7 +39,7 @@ from .algos_multilang import (
     count_logical_loc,
     measure_code_readability,
 )
-from .common import GradeOutcome, SandboxRunner, TaskSpec
+from .common import GradeOutcome, SandboxInfrastructureError, SandboxRunner, TaskSpec
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1660,6 +1661,14 @@ int main(void) {
     assert(intervals_contains(out, m, 21));
     assert(!intervals_contains(out, m, 9) && !intervals_contains(out, m, 26));
 
+    const int64_t p = -4294967297;
+    const Interval edge[] = {{INT64_MAX, INT64_MAX}, {p, p}, {INT64_MAX - 1, INT64_MAX}};
+    m = intervals_merge(edge, 3, out);
+    assert(m == 2 && out[0].lo == p && out[0].hi == p);
+    assert(out[1].lo == INT64_MAX - 1 && out[1].hi == INT64_MAX);
+    assert(intervals_contains(out, m, p) && !intervals_contains(out, m, p + 1));
+    assert(intervals_contains(out, m, INT64_MAX - 1) && intervals_contains(out, m, INT64_MAX));
+
     /* O(N log N) stress test: 30,000 intervals + 50,000 point queries */
     const size_t N = 30000;
     Interval *big = (Interval *)malloc(N * sizeof(Interval));
@@ -1763,6 +1772,13 @@ int main() {
     assert(out[1].lo == 10 && out[1].hi == 25);
     assert(contains_point(out, -4999999990LL) && contains_point(out, 21) && !contains_point(out, 9));
 
+    const std::int64_t p = -4294967297;
+    auto edge = merge_intervals({{INT64_MAX, INT64_MAX}, {p, p}, {INT64_MAX - 1, INT64_MAX}});
+    assert(edge.size() == 2 && edge[0].lo == p && edge[0].hi == p);
+    assert(edge[1].lo == INT64_MAX - 1 && edge[1].hi == INT64_MAX);
+    assert(contains_point(edge, p) && !contains_point(edge, p + 1));
+    assert(contains_point(edge, INT64_MAX - 1) && contains_point(edge, INT64_MAX));
+
     const std::size_t N = 30000;
     std::vector<Interval> big(N);
     for (std::size_t i = 0; i < N; ++i) {
@@ -1836,6 +1852,12 @@ fn main() {
     ]);
     assert_eq!(out, vec![(-5_000_000_000, -4_999_999_980), (10, 25)]);
     assert!(contains_point(&out, -4_999_999_990) && contains_point(&out, 21) && !contains_point(&out, 9));
+
+    let p = -4294967297;
+    let edge = merge_intervals(&[(i64::MAX, i64::MAX), (p, p), (i64::MAX - 1, i64::MAX)]);
+    assert_eq!(edge, vec![(p, p), (i64::MAX - 1, i64::MAX)]);
+    assert!(contains_point(&edge, p) && !contains_point(&edge, p + 1));
+    assert!(contains_point(&edge, i64::MAX - 1) && contains_point(&edge, i64::MAX));
 
     let n = 30_000usize;
     let big: Vec<(i64, i64)> = (0..n).map(|i| { let b = ((i * 7919) % n) as i64 * 10; (b, b + 4) }).collect();
@@ -1946,6 +1968,13 @@ func main() {
 	must(len(out) == 2 && out[0] == (Interval{-5000000000, -4999999980}) && out[1] == (Interval{10, 25}), "merge")
 	must(ContainsPoint(out, -4999999990) && ContainsPoint(out, 21) && !ContainsPoint(out, 9), "contains")
 
+	const p int64 = -4294967297
+	const top int64 = 1<<63 - 1
+	edge := MergeIntervals([]Interval{{top, top}, {p, p}, {top - 1, top}})
+	must(len(edge) == 2 && edge[0] == (Interval{p, p}) && edge[1] == (Interval{top - 1, top}), "edge")
+	must(ContainsPoint(edge, p) && !ContainsPoint(edge, p+1), "singleton")
+	must(ContainsPoint(edge, top-1) && ContainsPoint(edge, top), "endpoints")
+
 	const n = 30000
 	big := make([]Interval, n)
 	for i := 0; i < n; i++ {
@@ -2017,6 +2046,13 @@ assert out == [(-5_000_000_000, -4_999_999_980), (10, 25)], out
 assert candidate.contains_point(out, -4_999_999_990) and candidate.contains_point(out, 21)
 assert not candidate.contains_point(out, 9) and not candidate.contains_point(out, 26)
 
+p = -4294967297
+top = (1 << 63) - 1
+edge = candidate.merge_intervals([(top, top), (p, p), (top - 1, top)])
+assert edge == [(p, p), (top - 1, top)]
+assert candidate.contains_point(edge, p) and not candidate.contains_point(edge, p + 1)
+assert candidate.contains_point(edge, top - 1) and candidate.contains_point(edge, top)
+
 n = 25000
 big = [(((i * 7919) % n) * 10, ((i * 7919) % n) * 10 + 4) for i in range(n)]
 bout = candidate.merge_intervals(big)
@@ -2080,18 +2116,21 @@ INTERFACE_CATALOG: dict[str, InterfaceTaskSpec] = {
 }
 
 
+def _register_train_batches() -> None:
+    from . import interface_batch_algo, interface_batch_ds, interface_batch_sys
+
+    interface_batch_ds.register_batch_ds_tasks()
+    interface_batch_sys.register_batch_sys_tasks()
+    interface_batch_algo.register_batch_algo_tasks()
+
+
 def load_full_interface_catalog() -> dict[str, InterfaceTaskSpec]:
-    """Ensure all 18 train and strictly held-out multi-language interface modules (90 cells) are registered."""
-    from . import interface_batch_algo as _algo
-    from . import interface_batch_ds as _ds
+    """Explicitly include evaluation modules alongside the public training catalog."""
     from . import interface_batch_heldout2 as _held2
-    from . import interface_batch_sys as _sys
     from . import interface_tasks_heldout as _held
 
+    _register_train_batches()
     _held.register_heldout_interface_tasks()
-    _ds.register_batch_ds_tasks()
-    _sys.register_batch_sys_tasks()
-    _algo.register_batch_algo_tasks()
     _held2.register_batch_heldout2_tasks()
     return INTERFACE_CATALOG
 
@@ -2109,7 +2148,7 @@ class InterfaceBenchEnv:
         run_ubsan: bool = True,
         strict_hygiene: bool = True,
     ) -> None:
-        self.runner = runner or SandboxRunner(core=0, allow_fallback=True)
+        self.runner = runner or SandboxRunner()
         self.readability_weight = readability_weight
         self.loc_weight = loc_weight
         self.doc_weight = doc_weight
@@ -2117,7 +2156,7 @@ class InterfaceBenchEnv:
         self.strict_hygiene = strict_hygiene
 
     def make_task(self, task_id: str, language: str, *, seed: int = 20261128) -> TaskSpec:
-        load_full_interface_catalog()
+        _register_train_batches()
         if task_id not in INTERFACE_CATALOG:
             raise KeyError(f"Unknown interface task {task_id!r}; available: {sorted(INTERFACE_CATALOG)}")
         lang = language.lower().strip()
@@ -2141,7 +2180,7 @@ class InterfaceBenchEnv:
         )
 
     def grade(self, task: TaskSpec, source_code: str) -> GradeOutcome:
-        load_full_interface_catalog()
+        _register_train_batches()
         spec = INTERFACE_CATALOG[task.metadata["interface_task_id"]]
         lang = str(task.metadata["language"])
         bundle = spec.bundles[lang]
@@ -2170,14 +2209,20 @@ class InterfaceBenchEnv:
                     flags=re.MULTILINE,
                 )
             (wd / bundle.candidate_filename).write_text(cand_disk_code, encoding="utf-8")
-            (wd / bundle.harness_filename).write_text(bundle.harness_content, encoding="utf-8")
+            harness = bundle.harness_content
+            if spec.task_id == "interval_merge":
+                # Keep p + 1 in the gap and avoid spelling INT64_MIN as a negated C literal.
+                p = random.Random(task.metadata["seed"]).randrange(-(1 << 63) + 1, (1 << 63) - 4)
+                # The unseeded, standalone drivers probe just below -2**32.
+                harness = harness.replace("-4294967297", str(p), 1)
+            (wd / bundle.harness_filename).write_text(harness, encoding="utf-8")
 
             build_warnings = 0
             env_map: dict[str, str] = {}
             if lang in ("c", "cpp"):
                 cc = (shutil.which("gcc") or shutil.which("clang")) if lang == "c" else (shutil.which("g++") or shutil.which("clang++"))
                 if not cc:
-                    raise RuntimeError(f"No compiler found for {lang}")
+                    raise SandboxInfrastructureError(f"No compiler found for {lang}")
                 cc_bin = pathlib.Path(cc).name
                 std_flag = "-std=c17" if lang == "c" else "-std=c++20"
                 # 1. Compile ONLY candidate to .o under strict flags so every warning is strictly candidate's own.
@@ -2219,10 +2264,7 @@ class InterfaceBenchEnv:
                     return GradeOutcome(task.task_id, False, 0.0, {"language": lang}, f"build_failed: {b_err[:400]}")
                 run_argv = ("./test_bin",)
             elif lang == "go":
-                for sub in (".gocache", ".gopath"):
-                    (wd / sub).mkdir(exist_ok=True)
-                sb_root = "/sandbox" if self.runner.probe_bwrap() else str(wd)
-                env_map = {"GOCACHE": f"{sb_root}/.gocache", "GOPATH": f"{sb_root}/.gopath", "CGO_ENABLED": "0"}
+                env_map = {"CGO_ENABLED": "0"}
                 b_res = self.runner.run(
                     ("go", "build", "-o", "test_bin", bundle.candidate_filename, bundle.harness_filename),
                     workdir=wd,
@@ -2263,7 +2305,7 @@ class InterfaceBenchEnv:
                 return GradeOutcome(task.task_id, False, 0.0, {"language": lang}, f"timeout>{spec.time_limit_s}s")
             out_txt = exec_res.stdout.decode("utf-8", errors="replace").strip()
             err_txt = exec_res.stderr.decode("utf-8", errors="replace").strip()
-            if exec_res.returncode != 0 or out_txt != "OK":
+            if exec_res.output_limit_exceeded or exec_res.returncode != 0 or out_txt != "OK":
                 return GradeOutcome(
                     task.task_id,
                     False,

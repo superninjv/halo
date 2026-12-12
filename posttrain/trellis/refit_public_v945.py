@@ -152,6 +152,25 @@ def is_pinned_sha(rev: str) -> bool:
     return bool(_COMMIT_SHA_RE.fullmatch(rev.strip()))
 
 
+SCORE_MIN_VALID_KL: float = -1e-6
+
+
+def validate_score_metric_domain(kl: float, agree: float, *, split_tag: str) -> tuple[float, float]:
+    """Enforce mathematically valid score domains at BOTH selection and export gates:
+    finite KL >= -1e-6 (FP64 nonnegativity floor) and finite top-1 agreement in [0.0, 1.0]."""
+    if not math.isfinite(kl) or kl < SCORE_MIN_VALID_KL:
+        raise ValueError(
+            f"Score domain check FAILED ({split_tag}): invalid kl={kl!r} "
+            f"(must be finite and >= {SCORE_MIN_VALID_KL})"
+        )
+    if not math.isfinite(agree) or agree < 0.0 or agree > 1.0:
+        raise ValueError(
+            f"Score domain check FAILED ({split_tag}): invalid agree={agree!r} "
+            f"(must be finite and in [0.0, 1.0])"
+        )
+    return kl, agree
+
+
 def validate_score_thresholds(max_kl: float, min_agree: float, *, split_tag: str) -> tuple[float, float]:
     if isinstance(max_kl, bool) or not isinstance(max_kl, (int, float)) or not math.isfinite(max_kl) or max_kl <= 0.0:
         raise ValueError(f"Invalid non-finite or non-positive max_kl for {split_tag}: {max_kl!r}")
@@ -735,6 +754,13 @@ def verify_dense_b5c(dense_path: Path, *, config: TextConfig) -> str:
                 )
             if scs.numel() == 0 or not bool(torch.isfinite(scs).all().item()):
                 raise ValueError(f"{dense_path}: invalid/non-finite scales for {base}")
+            n_min = int(nums.min().item())
+            n_max = int(nums.max().item())
+            if n_min < -15 or n_max > 15:
+                raise ValueError(
+                    f"{dense_path}: block5 codes out of [-15, 15] range for {base}: [{n_min}, {n_max}] "
+                    f"(would wrap in dense_hip.cuh 5-bit packing!)"
+                )
     return sha256_file(dense_path)
 
 
@@ -810,8 +836,13 @@ def verify_uniform_bank(
                 raise ValueError(f"{fpath}: invalid/non-finite scales")
         paths.append(fpath)
 
-    # Also scan for any stray layer files (e.g., layer24.gate-up.fit-v3.b3.safetensors)!
-    all_bank_files = sorted(cut_cache.glob(f"layer*.{part}.fit-{tag}*.safetensors"))
+    # Also scan for any stray layer files with the EXACT bank tag boundary (never matching e.g. fit-v2-other-*!).
+    all_bank_files = sorted(
+        {
+            *cut_cache.glob(f"layer*.{part}.fit-{tag}.safetensors"),
+            *cut_cache.glob(f"layer*.{part}.fit-{tag}.b*.safetensors"),
+        }
+    )
     if all_bank_files != sorted(paths):
         stray = sorted({p.name for p in all_bank_files} - {p.name for p in paths})
         raise ValueError(f"Unexpected stray files for uniform bank {tag} {part}: {stray[:6]}")
@@ -1165,10 +1196,7 @@ def verify_score_report(
         raise ValueError(f"Score gate FAILED ({split_tag}): invalid kl={raw_kl!r}")
     if isinstance(raw_agree, bool) or not isinstance(raw_agree, (int, float)):
         raise ValueError(f"Score gate FAILED ({split_tag}): invalid agree={raw_agree!r}")
-    full_kl = float(raw_kl)
-    full_agree = float(raw_agree)
-    if not math.isfinite(full_kl) or not math.isfinite(full_agree):
-        raise ValueError(f"Score gate FAILED ({split_tag}): non-finite kl={full_kl!r} or agree={full_agree!r}")
+    full_kl, full_agree = validate_score_metric_domain(float(raw_kl), float(raw_agree), split_tag=split_tag)
 
     if expected_assistant_positions is not None:
         if type(expected_assistant_positions) is not int or expected_assistant_positions <= 0:
@@ -1192,12 +1220,9 @@ def verify_score_report(
             raise ValueError(f"Score gate FAILED ({split_tag} assistant): invalid kl={asst_kl_raw!r}")
         if isinstance(asst_agree_raw, bool) or not isinstance(asst_agree_raw, (int, float)):
             raise ValueError(f"Score gate FAILED ({split_tag} assistant): invalid agree={asst_agree_raw!r}")
-        kl = float(asst_kl_raw)
-        agree = float(asst_agree_raw)
-        if not math.isfinite(kl) or not math.isfinite(agree):
-            raise ValueError(
-                f"Score gate FAILED ({split_tag} assistant): non-finite kl={kl!r} or agree={agree!r}"
-            )
+        kl, agree = validate_score_metric_domain(
+            float(asst_kl_raw), float(asst_agree_raw), split_tag=f"{split_tag} assistant"
+        )
         passed = (kl <= max_kl) and (agree >= min_agree)
         verdict = {
             "split": split_tag,

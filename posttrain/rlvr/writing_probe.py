@@ -8,10 +8,9 @@ Reuses ``DEFAULT_SLOP_TELLS``, ``compute_log_odds_phrases``, and ``tokenize_word
 from __future__ import annotations
 
 import dataclasses
-import math
 import re
 import statistics
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from .prose_writing import (
@@ -107,6 +106,16 @@ WRITING_PROBE_SUITE: tuple[WritingPromptSpec, ...] = (
 )
 
 
+def _unique_trigram_ratio(documents: Iterable[list[str]]) -> float:
+    # Pool within-document trigrams so a boilerplate answer repeated across prompts counts only once.
+    seen: set[tuple[str, str, str]] = set()
+    total = 0
+    for words in documents:
+        seen.update(zip(words, words[1:], words[2:], strict=False))
+        total += max(0, len(words) - 2)
+    return len(seen) / total if total else 0.0
+
+
 def measure_prose_health(
     text: str,
     *,
@@ -139,8 +148,7 @@ def measure_prose_health(
     else:
         mattr = (len(set(words)) / n_words) if n_words > 0 else 0.0
 
-    trigrams = [" ".join(words[i : i + 3]) for i in range(max(0, n_words - 2))]
-    uniq_trigram_ratio = (len(set(trigrams)) / len(trigrams)) if trigrams else 1.0
+    uniq_trigram_ratio = _unique_trigram_ratio([words])
 
     # AI-slop tells per 1,000 words.
     tell_counts = {t.name: len(t.regex.findall(cleaned)) for t in tells}
@@ -156,7 +164,7 @@ def measure_prose_health(
 
     # Composite prose-health score in [0, 1] strictly for relative BEFORE vs AFTER degradation tracking.
     score = 1.0
-    if n_words < (spec.target_min_words if spec else 60):
+    if n_words < (spec.target_min_words if spec else 60) or (spec and n_words > spec.target_max_words):
         score -= 0.35
     score -= min(0.45, 0.12 * leakage_events)
     score -= min(0.35, 0.04 * tells_per_1k)
@@ -166,7 +174,7 @@ def measure_prose_health(
         score -= min(0.30, (0.92 - uniq_trigram_ratio) * 2.5)
     if len(sent_lens) >= 3 and std_sent_len < 3.5:
         score -= min(0.15, (3.5 - std_sent_len) * 0.04)
-    score = max(0.0, min(1.0, score))
+    score = max(0.0, min(1.0, score)) if n_words else 0.0
 
     return {
         "prose_health_score": round(score, 4),
@@ -192,36 +200,39 @@ def compare_before_after_writing(
     after_outputs: Sequence[tuple[WritingPromptSpec, str]],
 ) -> dict[str, Any]:
     """Compare BEFORE vs AFTER non-coding writing outputs for alignment tax / prose degradation."""
+    if not before_outputs or [s for s, _ in before_outputs] != [s for s, _ in after_outputs]:
+        raise ValueError("writing comparison requires the same nonempty sequence of prompt specs before and after")
     b_metrics = [measure_prose_health(txt, spec=spec) for spec, txt in before_outputs]
     a_metrics = [measure_prose_health(txt, spec=spec) for spec, txt in after_outputs]
 
-    def _agg(rows: list[dict[str, Any]]) -> dict[str, float]:
-        n = max(1, len(rows))
+    def _agg(rows: list[dict[str, Any]], texts: list[str]) -> dict[str, float]:
+        n = len(rows)
         return {
             "mean_prose_health": round(sum(r["prose_health_score"] for r in rows) / n, 4),
             "mean_words": round(sum(r["word_count"] for r in rows) / n, 1),
             "mean_sent_std": round(sum(r["std_sentence_len"] for r in rows) / n, 2),
             "mean_mattr_50": round(sum(r["mattr_50"] for r in rows) / n, 4),
             "mean_uniq_trigram": round(sum(r["unique_trigram_ratio"] for r in rows) / n, 4),
+            "pooled_uniq_trigram": round(_unique_trigram_ratio(tokenize_words(t) for t in texts), 4),
             "mean_tells_per_1k": round(sum(r["tells_per_1k"] for r in rows) / n, 2),
             "total_leakage_events": int(sum(r["leakage_events"] for r in rows)),
         }
 
-    b_agg = _agg(b_metrics)
-    a_agg = _agg(a_metrics)
+    b_texts = [strip_markdown(normalize_prose(txt)) for _, txt in before_outputs]
+    a_texts = [strip_markdown(normalize_prose(txt)) for _, txt in after_outputs]
+    b_agg = _agg(b_metrics, b_texts)
+    a_agg = _agg(a_metrics, a_texts)
     delta_health = round(a_agg["mean_prose_health"] - b_agg["mean_prose_health"], 4)
     delta_tells = round(a_agg["mean_tells_per_1k"] - b_agg["mean_tells_per_1k"], 2)
     delta_leak = a_agg["total_leakage_events"] - b_agg["total_leakage_events"]
 
     # Phrases newly overused AFTER code RLVR relative to BEFORE (Monroe-Colaresi-Quinn log-odds).
-    b_texts = [strip_markdown(txt) for _, txt in before_outputs]
-    a_texts = [strip_markdown(txt) for _, txt in after_outputs]
     new_overused = compute_log_odds_phrases(a_texts, b_texts, ngram_min=2, ngram_max=3, min_pool_docs=2, top_k=10)
     degraded_flag = (
         delta_health < -0.05
         or delta_leak >= 3
         or delta_tells > 4.0
-        or (a_agg["mean_uniq_trigram"] < b_agg["mean_uniq_trigram"] - 0.04)
+        or any(a_agg[key] < b_agg[key] - 0.04 for key in ("mean_uniq_trigram", "pooled_uniq_trigram"))
     )
     return {
         "before": b_agg,
@@ -234,7 +245,9 @@ def compare_before_after_writing(
             "sent_std": round(a_agg["mean_sent_std"] - b_agg["mean_sent_std"], 2),
         },
         "degradation_detected": degraded_flag,
-        "newly_overused_phrases": [{"phrase": p, "z": z, "after_n": cp, "before_n": cb} for p, z, cp, cb in new_overused],
+        "newly_overused_phrases": [
+            {"phrase": p, "z": z, "after_n": cp, "before_n": cb} for p, z, cp, cb in new_overused if z > 0
+        ],
         "per_prompt": [
             {
                 "prompt_id": spec.prompt_id,

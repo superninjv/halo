@@ -11,6 +11,7 @@ from halo.environments.sandbox.bubblewrap import BubblewrapSandbox
 from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.modal_sandbox import ModalSandbox
 from halo.environments.sandbox.remote import RemoteSandbox
+from halo.environments.sandbox.rootless_bwrap import RootlessBwrapSandbox
 from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,7 @@ _unisolated_warned: set[Hashable] = set()
 BACKENDS: dict[str, type[SandboxExecutor]] = {
     "local": LocalSubprocessSandbox,
     "bubblewrap": BubblewrapSandbox,
+    "rootless_bwrap": RootlessBwrapSandbox,
     "remote": RemoteSandbox,
     "modal": ModalSandbox,
     "baseten": BasetenSandbox,
