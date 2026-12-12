@@ -1,5 +1,6 @@
 """In-place StandaloneInklingStage updates for the native Wave32 Box-12 actor."""
 
+import itertools
 import time
 
 import torch
@@ -9,6 +10,28 @@ _META_BYTES = 24
 _SCALE_OFFSET = 16
 _BITS_OFFSET = 20
 _WAVE = 32
+_BUCKET_UID_SEQ = itertools.count(1)
+_UNSYNCED = object()
+
+
+def bump_bucket_code_version(bucket) -> int:
+    ver = int(getattr(bucket, "_code_version", 0)) + 1
+    bucket._code_version = ver
+    return ver
+
+
+def invalidate_actor_code_cache(w) -> None:
+    cache = getattr(w, "_synced_code_versions", None)
+    if isinstance(cache, dict):
+        cache.clear()
+
+
+def _bucket_uid(bucket) -> int:
+    uid = getattr(bucket, "_sync_bucket_uid", None)
+    if uid is None:
+        uid = next(_BUCKET_UID_SEQ)
+        bucket._sync_bucket_uid = uid
+    return int(uid)
 
 
 def _sync_codes(w, prefix, bucket, metas, experts):
@@ -70,7 +93,14 @@ def _sync_codes(w, prefix, bucket, metas, experts):
         starts.index_copy_(0, slots, bucket.start_state.to(starts.device))
 
 
-def _sync_experts(stage, w, synced):
+def _sync_experts(stage, w, synced, *, dirty_only: bool = False):
+    synced_ver = getattr(w, "_synced_code_versions", None)
+    if synced_ver is None:
+        synced_ver = {}
+        try:
+            setattr(w, "_synced_code_versions", synced_ver)
+        except Exception:
+            synced_ver = None
     for part in stage.iter_trellis_parts():
         prefix = f"exp.L{part.layer}.{part.part}"
         metas = w.arena.view(f"{prefix}.metas").view(stage.config.experts, _META_BYTES)
@@ -82,7 +112,13 @@ def _sync_experts(stage, w, synced):
             shadows = (bucket.u_lat, bucket._offload_grad_anchor)
             active = [p for p in shadows if p is not None and p.requires_grad]
             if active:
-                _sync_codes(w, prefix, bucket, metas, experts)
+                key = (prefix, int(bucket.bits))
+                cur_state = (_bucket_uid(bucket), int(getattr(bucket, "_code_version", 0)))
+                prev_state = synced_ver.get(key, _UNSYNCED) if synced_ver is not None else _UNSYNCED
+                if (not dirty_only) or (cur_state != prev_state):
+                    _sync_codes(w, prefix, bucket, metas, experts)
+                    if synced_ver is not None:
+                        synced_ver[key] = cur_state
                 synced.update(id(p) for p in active)
             scales.index_copy_(0, experts, bucket.scale.to(scales))
             synced.add(id(bucket.scale))
@@ -110,13 +146,17 @@ def _sync_queries(stage, w, synced):
 
 
 @torch.inference_mode()
-def sync_stage_to_sglang_trellis(stage, w, *, verify_complete: bool = False) -> float:
+def sync_stage_to_sglang_trellis(stage, w, *, verify_complete: bool = False, dirty_only: bool = False) -> float:
     """Update idle Wave32LoadedModel weights in place and return elapsed milliseconds.
 
     Call after any code resnap, between rollouts with fresh KV state. With
     verify_complete, raise if a trainable stage parameter has no actor update.
+    With dirty_only, skip swizzling/copying buckets whose `_code_version` has not changed.
     """
     device = w.arena.device
+    stage_dev = getattr(stage, "device", device)
+    if stage_dev.type != "cpu" and stage_dev != device:
+        torch.accelerator.synchronize(stage_dev)
     if device.type != "cpu":
         torch.accelerator.synchronize(device)
     start = time.perf_counter()
@@ -126,7 +166,7 @@ def sync_stage_to_sglang_trellis(stage, w, *, verify_complete: bool = False) -> 
             table = stage.table_bank.get(bits)
             w.tables_f16[bits].copy_(table.reshape(-1), non_blocking=True)
             synced.add(id(table))
-    _sync_experts(stage, w, synced)
+    _sync_experts(stage, w, synced, dirty_only=dirty_only)
     params = dict(stage.named_parameters())
     for local_name, hf_name in stage._hf_param_map().items():
         p = params.get(local_name)

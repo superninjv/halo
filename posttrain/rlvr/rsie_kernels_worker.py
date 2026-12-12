@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import select
 import struct
@@ -14,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .common import SandboxInfrastructureError, python_mounts
+from .common import SandboxInfrastructureError, _alternatives_symlinks, python_mounts
 
 # runner.py's address-space budget, runner{,_c}.py's wall budgets. GCC gets a
 # bounded private build tree, not write access to any host directory.
@@ -86,6 +87,27 @@ class Rejected(Exception):
     """A submission failed, as opposed to a missing runtime or a broken oracle."""
 
 
+@functools.cache
+def _bwrap_ns_flags() -> tuple[str, ...]:
+    """Use full --unshare-all --disable-userns on bare Linux; fall back cleanly in read-only /proc/sys containers."""
+    candidates = (
+        ("--unshare-all", "--unshare-user", "--disable-userns"),
+        ("--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-net", "--unshare-uts"),
+    )
+    for flags in candidates:
+        probe = ["bwrap", *flags, "--new-session", "--die-with-parent"]
+        for p in ("/usr", "/lib", "/lib64", "/bin"):
+            if Path(p).exists():
+                probe += ["--ro-bind", p, p]
+        probe += ["--dev", "/dev", "--", "/bin/true"]
+        try:
+            if subprocess.run(probe, capture_output=True, timeout=5.0, check=False).returncode == 0:
+                return flags
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return candidates[0]
+
+
 def _command(core: int, src: Path, entry: str | None) -> list[str]:
     # SandboxRunner.run is a one-shot capture. A persistent worker lets the
     # host stop the clock on the last output byte, not on sandbox teardown.
@@ -94,9 +116,7 @@ def _command(core: int, src: Path, entry: str | None) -> list[str]:
         "-c",
         str(core),
         "bwrap",
-        "--unshare-all",
-        "--unshare-user",
-        "--disable-userns",
+        *_bwrap_ns_flags(),
         "--new-session",
         "--die-with-parent",
     ]
@@ -106,6 +126,8 @@ def _command(core: int, src: Path, entry: str | None) -> list[str]:
     for path in sorted(roots):
         if path.is_dir() and not any(parent in roots for parent in path.parents):
             cmd += ["--ro-bind", str(path), str(path)]
+    for target, link_path in _alternatives_symlinks():
+        cmd += ["--symlink", target, link_path]
     cmd += [
         "--dev",
         "/dev",

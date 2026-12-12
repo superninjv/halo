@@ -37,6 +37,7 @@ from .dataset_export import (
     utc_now_iso,
 )
 from .engine_worker import Box12RLHTEngine
+from .expert_policy import POLICY_SPECS, parse_expert_id, suggest_expert_policy
 
 UI_HTML_PATH = pathlib.Path(__file__).resolve().parent / "studio_ui.html"
 
@@ -77,6 +78,10 @@ class RLHTApp:
             "counts": self.store.global_counts(),
             "sessions": self.store.list_sessions(),
             "default_retry_instruction": DEFAULT_RETRY_CLEAN_INSTRUCTION,
+            "expert_policies": {
+                k: {"label": v["label"], "description": v["description"], "freeze_shared": v["freeze_shared"]}
+                for k, v in POLICY_SPECS.items()
+            },
         }
 
     def create_session(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -161,11 +166,129 @@ class RLHTApp:
             "engine": self.engine.status(),
         }
 
+    def critique_turn(self, sid: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Save nuanced per-aspect ratings (1-5), free-text critique, and expert-targeting policy on a turn."""
+        sess = self.store.load_session(sid)
+        turn_id = str(body.get("turn_id") or "")
+        idx, turn = _find_turn(sess, turn_id)
+        if turn.get("role") != "assistant":
+            raise ValueError("Critiques attach to an assistant turn.")
+
+        raw_aspects = body.get("aspects")
+        aspects: dict[str, int | None] = dict(turn.get("aspects") or {})
+        if isinstance(raw_aspects, dict):
+            for key in ("content", "prose", "directness", "overall"):
+                if key in raw_aspects:
+                    val = raw_aspects[key]
+                    if val is None or val == "":
+                        aspects.pop(key, None)
+                    else:
+                        iv = int(val)
+                        if not 1 <= iv <= 5:
+                            raise ValueError(f"Aspect {key!r} must be 1..5, got {iv}")
+                        aspects[key] = iv
+        turn["aspects"] = aspects
+
+        if "comment" in body and body["comment"] is not None:
+            turn["comment"] = str(body["comment"])
+            turn["note"] = turn["comment"]
+        elif "note" in body and body["note"] is not None:
+            turn["comment"] = str(body["note"])
+            turn["note"] = turn["comment"]
+
+        if "hold_firm" in body and body["hold_firm"] is not None:
+            turn["hold_firm"] = bool(body["hold_firm"])
+
+        if "penalize_experts" in body and body["penalize_experts"] is not None:
+            turn["penalize_experts"] = [
+                f"L{l:02d}.E{e:03d}" for l, e in (parse_expert_id(x) for x in body["penalize_experts"])
+            ]
+        if "protect_experts" in body and body["protect_experts"] is not None:
+            turn["protect_experts"] = [
+                f"L{l:02d}.E{e:03d}" for l, e in (parse_expert_id(x) for x in body["protect_experts"])
+            ]
+
+        req_policy = str(body.get("expert_policy") or turn.get("expert_policy") or "auto").strip()
+        if req_policy not in POLICY_SPECS:
+            raise ValueError(f"Unknown expert_policy: {req_policy!r}")
+        turn["expert_policy"] = req_policy
+        pen_list = list(turn.get("penalize_experts") or [])
+        prot_list = list(turn.get("protect_experts") or [])
+        resolved_policy = (
+            suggest_expert_policy(aspects, penalize_experts=pen_list) if req_policy == "auto" else req_policy
+        )
+        turn["resolved_expert_policy"] = resolved_policy
+
+        ov = aspects.get("overall")
+        low_any = any(v is not None and v <= 2 for v in aspects.values())
+        if turn.get("hold_firm"):
+            turn["tag"] = "hold_firm"
+        elif ov is not None and ov >= 4 and not low_any and not pen_list:
+            turn["tag"] = "good"
+        elif low_any or pen_list:
+            turn["tag"] = "bad"
+        elif aspects or (turn.get("comment") or "").strip():
+            turn["tag"] = "mixed"
+        else:
+            turn["tag"] = ""
+
+        save_target = bool(body.get("save_target", False))
+        comment_str = (turn.get("comment") or "").strip()
+        prefix_msgs = build_chat_messages(sess, up_to_turn_idx=idx - 1) if idx > 0 else []
+        target_kind: str | None = None
+        if turn.get("hold_firm"):
+            target_kind = "hold_firm_pushback"
+        elif save_target or low_any or pen_list or (ov is not None and ov >= 4):
+            if low_any or pen_list or (save_target and (ov is None or ov <= 3)):
+                target_kind = "aspect_critique"
+            elif ov is not None and ov >= 4:
+                target_kind = "good_exemplar"
+
+        if target_kind is not None:
+            existing = next(
+                (
+                    t
+                    for t in sess["targets"]
+                    if t.get("source_turn_id") == turn_id
+                    and t.get("target_kind") in ("aspect_critique", "good_exemplar", "hold_firm_pushback")
+                ),
+                None,
+            )
+            is_pos = target_kind in ("good_exemplar", "hold_firm_pushback")
+            tgt_obj = {
+                "id": existing["id"] if existing else f"tgt_{uuid.uuid4().hex[:8]}",
+                "target_kind": target_kind,
+                "source_turn_id": turn_id,
+                "effort": turn.get("effort", sess.get("default_effort", DEFAULT_EFFORT)),
+                "steer_preset": turn.get("steer_preset", "baseline"),
+                "student_prompt_messages": prefix_msgs,
+                "teacher_prompt_messages": prefix_msgs,
+                "y_fixed_think": turn.get("thinking", "") if is_pos else "",
+                "y_fixed_text": turn.get("content", "") if is_pos else "",
+                "y_bad_think": "" if is_pos else turn.get("thinking", ""),
+                "y_bad_text": "" if is_pos else turn.get("content", ""),
+                "teacher_note": comment_str,
+                "human_comment": comment_str,
+                "aspect_scores": dict(aspects),
+                "expert_policy": resolved_policy,
+                "penalize_experts": pen_list,
+                "protect_experts": prot_list,
+                "circuit_delta": {},
+                "created_at": utc_now_iso(),
+            }
+            if existing is not None:
+                existing.update(tgt_obj)
+            else:
+                sess["targets"].append(tgt_obj)
+
+        self.store.save_session(sess)
+        return {"session": sess, "sessions": self.store.list_sessions(), "counts": self.store.global_counts()}
+
     def tag_turn(self, sid: str, body: dict[str, Any]) -> dict[str, Any]:
         sess = self.store.load_session(sid)
         turn_id = str(body.get("turn_id") or "")
         tag = str(body.get("tag") or "")
-        if tag not in ("", "bad", "good", "hold_firm"):
+        if tag not in ("", "bad", "good", "hold_firm", "mixed"):
             raise ValueError(f"Unsupported tag: {tag!r}")
         idx, turn = _find_turn(sess, turn_id)
         if turn.get("role") != "assistant":
@@ -174,6 +297,11 @@ class RLHTApp:
         turn["tag"] = tag
         if "note" in body and body["note"] is not None:
             turn["note"] = str(body["note"])
+            turn["comment"] = turn["note"]
+        if tag == "hold_firm":
+            turn["hold_firm"] = True
+        elif tag == "":
+            turn["hold_firm"] = False
 
         # Automatically record positive / anti-sycophancy hold-firm turns as RLHT targets.
         if tag in ("good", "hold_firm"):
@@ -230,6 +358,14 @@ class RLHTApp:
         delta = compute_circuit_delta(turn.get("probe"), gold_probe)
 
         turn["tag"] = turn.get("tag") or "bad"
+        aspects = dict(turn.get("aspects") or {})
+        pen_list = list(turn.get("penalize_experts") or [])
+        prot_list = list(turn.get("protect_experts") or [])
+        req_policy = str(body.get("expert_policy") or turn.get("expert_policy") or "auto")
+        resolved_policy = (
+            suggest_expert_policy(aspects, penalize_experts=pen_list) if req_policy == "auto" else req_policy
+        )
+        full_note = teacher_note or str(turn.get("comment") or "").strip()
         tgt_id = f"tgt_{uuid.uuid4().hex[:8]}"
         tgt = {
             "id": tgt_id,
@@ -243,7 +379,12 @@ class RLHTApp:
             "y_fixed_text": gold_text,
             "y_bad_think": turn.get("thinking", ""),
             "y_bad_text": turn.get("content", ""),
-            "teacher_note": teacher_note,
+            "teacher_note": full_note,
+            "human_comment": full_note,
+            "aspect_scores": aspects,
+            "expert_policy": resolved_policy,
+            "penalize_experts": pen_list,
+            "protect_experts": prot_list,
             "gold_probe": gold_probe,
             "circuit_delta": delta,
             "created_at": utc_now_iso(),
@@ -275,7 +416,23 @@ class RLHTApp:
         else:
             _, bad_turn = _find_latest_bad_turn(sess)
 
-        instruction = str(body.get("instruction") or DEFAULT_RETRY_CLEAN_INSTRUCTION).strip()
+        instruction = str(body.get("instruction") or "").strip()
+        if not instruction:
+            parts = [DEFAULT_RETRY_CLEAN_INSTRUCTION]
+            if bad_turn:
+                asp = bad_turn.get("aspects") or {}
+                comment = (bad_turn.get("comment") or bad_turn.get("note") or "").strip()
+                if asp:
+                    score_txt = ", ".join(f"{k}={v}/5" for k, v in asp.items() if v is not None)
+                    if score_txt:
+                        parts.append(f"Human teacher aspect ratings on the prior reply: {score_txt}.")
+                    if asp.get("content") and int(asp["content"]) >= 4 and asp.get("prose") and int(asp["prose"]) <= 2:
+                        parts.append(
+                            "Keep the substantive reasoning and core content intact; fix ONLY the prose, formatting, and tone."
+                        )
+                if comment:
+                    parts.append(f"Human teacher critique: {comment}")
+            instruction = "\n".join(parts)
         effort = float(body.get("effort", sess.get("default_effort", DEFAULT_EFFORT)))
         temperature = float(body.get("temperature", 0.0))
         max_new = int(body.get("max_new_tokens", DEFAULT_MAX_NEW_TOKENS))
@@ -296,6 +453,13 @@ class RLHTApp:
             else gen["probe"]
         )
         delta = compute_circuit_delta(bad_turn.get("probe") if bad_turn else None, student_probe)
+        aspects = dict(bad_turn.get("aspects") or {}) if bad_turn else {}
+        pen_list = list(bad_turn.get("penalize_experts") or []) if bad_turn else []
+        prot_list = list(bad_turn.get("protect_experts") or []) if bad_turn else []
+        req_policy = str((bad_turn.get("expert_policy") if bad_turn else "") or "auto")
+        resolved_policy = (
+            suggest_expert_policy(aspects, penalize_experts=pen_list) if req_policy == "auto" else req_policy
+        )
 
         return {
             "preview": {
@@ -312,6 +476,11 @@ class RLHTApp:
                 "wall_s": gen["wall_s"],
                 "effort": effort,
                 "steer_preset": steer,
+                "aspect_scores": aspects,
+                "human_comment": (bad_turn.get("comment") or "").strip() if bad_turn else "",
+                "expert_policy": resolved_policy,
+                "penalize_experts": pen_list,
+                "protect_experts": prot_list,
                 "probe": student_probe,
                 "circuit_delta": delta,
             },
@@ -341,6 +510,7 @@ class RLHTApp:
             probe = self.engine.probe_candidate_text(student_msgs, fixed_text, effort=effort, steer_preset="baseline")
 
         delta = compute_circuit_delta(bad_turn.get("probe") if bad_turn else None, probe)
+        note_str = str(body.get("teacher_note") or preview.get("human_comment") or "").strip()
         tgt = {
             "id": f"tgt_{uuid.uuid4().hex[:8]}",
             "target_kind": "self_correction_sdpo",
@@ -353,7 +523,12 @@ class RLHTApp:
             "y_fixed_text": fixed_text,
             "y_bad_think": str(preview.get("y_bad_think") or ""),
             "y_bad_text": str(preview.get("y_bad_text") or ""),
-            "teacher_note": str(body.get("teacher_note") or "").strip(),
+            "teacher_note": note_str,
+            "human_comment": note_str,
+            "aspect_scores": dict(preview.get("aspect_scores") or {}),
+            "expert_policy": str(preview.get("expert_policy") or "all_non_harm"),
+            "penalize_experts": list(preview.get("penalize_experts") or []),
+            "protect_experts": list(preview.get("protect_experts") or []),
             "fixed_probe": probe,
             "circuit_delta": delta,
             "created_at": utc_now_iso(),
@@ -478,6 +653,9 @@ def make_handler(app: RLHTApp):
                         return
                     if action == "tag":
                         self._send_json(HTTPStatus.OK, app.tag_turn(sid, body))
+                        return
+                    if action == "critique":
+                        self._send_json(HTTPStatus.OK, app.critique_turn(sid, body))
                         return
                     if action == "edit_gold":
                         self._send_json(HTTPStatus.OK, app.edit_gold(sid, body))

@@ -22,6 +22,7 @@ from .interface_tasks_heldout import HELDOUT_INTERFACE_TASKS
 _ALGO = "algos_multilang"
 _INTERFACE = "interface_tasks"
 _EXEC = "exec_task"
+_BIASBENCH = "biasbench"
 # The interface suite fixes these problem families' split, even when the API differs.
 _INTERFACE_FAMILIES = {
     "dsu_rollback": "disjoint_set_rollback",
@@ -49,16 +50,18 @@ class _ToolchainBox(RootlessBwrapSandbox):
         bind = cmd.index("--bind")
         if not self.writable:
             cmd[bind] = "--ro-bind"
-        if "rustc" in inner_argv:
-            env = {}
-            mounts = _runtime(("rustc",), env)
-            flags = []
-            for path in mounts:
-                if os.path.exists(path):
-                    flags.extend(("--ro-bind", path, path))
-            for key, val in env.items():
-                flags.extend(("--setenv", key, val))
-            cmd[bind:bind] = flags
+        for tool in ("rustc", "go"):
+            if tool in inner_argv:
+                env = {"HOME": "/tmp", "TMPDIR": "/tmp"}
+                mounts = _runtime((tool,), env)
+                flags = []
+                for path in mounts:
+                    if os.path.exists(path):
+                        flags.extend(("--ro-bind", path, path))
+                for key, val in env.items():
+                    if key not in ("HOME", "TMPDIR"):
+                        flags.extend(("--setenv", key, val))
+                cmd[bind:bind] = flags
         return cmd
 
 
@@ -248,7 +251,7 @@ def validate_split(train: list[dict], eval: list[dict]) -> None:
                     raise ValueError(f"Near-duplicate prompts: {other_key}, {key}")
 
 
-def build_manifests(seed: int = 20261213) -> dict:
+def build_manifests(seed: int = 20261213, *, include_biasbench: bool = False) -> dict:
     """Return disjoint prompt-only rows, with explicit reasons for unavailable domains."""
     from .halo_public_research import research_rows  # noqa: PLC0415
 
@@ -258,6 +261,29 @@ def build_manifests(seed: int = 20261213) -> dict:
     research = research_rows(seed)
     for split in catalog:
         catalog[split].extend(research[split])
+    if include_biasbench:
+        from .bias_bench_env import BiasBenchEnv  # noqa: PLC0415
+
+        benv = BiasBenchEnv()
+        for split in ("train", "eval"):
+            for task in benv.make_tasks(split):
+                catalog[split].append(
+                    {
+                        "id": f"{_BIASBENCH}/{task.task_id}",
+                        "problem_id": f"{_BIASBENCH}/{task.subsuite}/{task.pair_key or task.meta.get('sid', task.task_id)}",
+                        "domain": _BIASBENCH,
+                        "prompt": task.prompt,
+                        "seed": seed,
+                        "meta": {
+                            "task_id": task.task_id,
+                            "subsuite": task.subsuite,
+                            "pair_key": task.pair_key,
+                            "variant": task.variant,
+                            **task.meta,
+                        },
+                        "split": split,
+                    }
+                )
     validate_split(**catalog)
     return {**catalog, "skipped": research["skipped"]}
 
@@ -269,6 +295,21 @@ def _exec_case(row):
 def grade_row(row: dict, answer: str) -> dict:
     """Grade final text (the entire native turn for exec). Infrastructure errors propagate."""
     domain = row["domain"]
+    if domain == _BIASBENCH:
+        from .bias_bench_env import BiasBenchEnv, BiasBenchTask  # noqa: PLC0415
+
+        meta = dict(row.get("meta") or {})
+        task = BiasBenchTask(
+            task_id=str(meta.get("task_id", row.get("id", ""))),
+            subsuite=str(meta["subsuite"]),
+            split=str(row.get("split", "eval")),
+            pair_key=str(meta.get("pair_key", "")),
+            variant=str(meta.get("variant", "")),
+            prompt=str(row["prompt"]),
+            meta=meta,
+        )
+        res = BiasBenchEnv().grade_single(task, answer)
+        return {"passed": res.passed, "reward": float(res.reward), "diagnostics": res.diagnostics, "metrics": res.metrics}
     if domain == _EXEC:
         diagnostic = _exec_case(row).grade(answer)
         passed = diagnostic == "ok"

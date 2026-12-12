@@ -3023,6 +3023,7 @@ class StandaloneInklingStage(nn.Module):
                     dist.broadcast(getattr(bucket, f"plane_{p_idx}"), src=src_rank, group=dp_gpu_group)
                 if bucket.flat_z is not None:
                     dist.broadcast(bucket.flat_z.view(torch.uint8), src=src_rank, group=dp_gpu_group)
+                bucket._code_version = int(getattr(bucket, "_code_version", 0)) + 1
                 if bucket.u_lat is not None:
                     dist.broadcast(bucket.u_lat.data, src=src_rank, group=dp_gpu_group)
                 if sync_offload_delta_u:
@@ -3440,6 +3441,7 @@ class StandaloneInklingStage(nn.Module):
         proximal_pull: float = 0.15,
         use_fisher: bool = True,
         chunk_e: int = 16,
+        only_dirty: bool = False,
     ) -> dict[str, Any]:
         assert self.table_bank is not None
         opt_state = optimizer.state if (optimizer is not None and hasattr(optimizer, "state")) else {}
@@ -3448,30 +3450,62 @@ class StandaloneInklingStage(nn.Module):
         }
         tot_changed = 0
         tot_checked = 0
+        dirty_buckets = 0
+        changed_buckets = 0
         by_bits: dict[int, list[int]] = {b: [0, 0] for b in BIT_WIDTHS}
-        for part in self.iter_trellis_parts():
-            for key, bucket in part.buckets.items():
-                tbl = bucket.active_table(self.table_bank)
-                cached_t = trellis_cache.get(bucket.bits) if bucket.local_table is None else None
-                if bucket.offload_state is not None and bucket.offload_state.enabled:
-                    rep = bucket.offload_state.viterbi_resnap_streaming(
-                        bucket, tbl, proximal_pull=proximal_pull, use_fisher=use_fisher, precomputed_trellis=cached_t, chunk_e=chunk_e
-                    )
-                elif bucket.u_lat is not None and bucket.u_lat.requires_grad:
-                    fw = None
-                    if use_fisher and bucket.u_lat in opt_state and "exp_avg_sq" in opt_state[bucket.u_lat]:
-                        fw = opt_state[bucket.u_lat]["exp_avg_sq"].float().sqrt()
-                    rep = bucket.viterbi_resnap(tbl, fisher_weights=fw, proximal_pull=proximal_pull, precomputed_trellis=cached_t)
-                else:
-                    continue
-                b = rep["bits"]
-                tot_changed += rep["changed_codes"]
-                tot_checked += rep["checked_codes"]
-                by_bits[b][0] += rep["changed_codes"]
-                by_bits[b][1] += rep["checked_codes"]
+        shared_prefetcher = None
+        table_digests: dict[int, bytes] = {}
+        if self.table_bank is not None:
+            from heal.cpu_offload import HostBucketState
+
+            for bits in self.table_bank.bits_tuple:
+                table_digests[bits] = HostBucketState._table_digest(self.table_bank.get(bits))
+        if self.device.type == "cuda":
+            from heal.cpu_offload import _ResnapH2DPrefetcher
+
+            shared_prefetcher = _ResnapH2DPrefetcher(self.device)
+        try:
+            for part in self.iter_trellis_parts():
+                for key, bucket in part.buckets.items():
+                    tbl = bucket.active_table(self.table_bank)
+                    cached_t = trellis_cache.get(bucket.bits) if bucket.local_table is None else None
+                    tbl_dig = table_digests.get(bucket.bits) if bucket.local_table is None else None
+                    if bucket.offload_state is not None and bucket.offload_state.enabled:
+                        rep = bucket.offload_state.viterbi_resnap_streaming(
+                            bucket,
+                            tbl,
+                            proximal_pull=proximal_pull,
+                            use_fisher=use_fisher,
+                            precomputed_trellis=cached_t,
+                            chunk_e=chunk_e,
+                            prefetcher=shared_prefetcher,
+                            only_dirty=only_dirty,
+                            table_digest=tbl_dig,
+                        )
+                    elif bucket.u_lat is not None and bucket.u_lat.requires_grad:
+                        fw = None
+                        if use_fisher and bucket.u_lat in opt_state and "exp_avg_sq" in opt_state[bucket.u_lat]:
+                            fw = opt_state[bucket.u_lat]["exp_avg_sq"].float().sqrt()
+                        rep = bucket.viterbi_resnap(tbl, fisher_weights=fw, proximal_pull=proximal_pull, precomputed_trellis=cached_t)
+                    else:
+                        continue
+                    b = rep["bits"]
+                    if rep["checked_codes"] > 0:
+                        dirty_buckets += 1
+                    if rep["changed_codes"] > 0:
+                        changed_buckets += 1
+                    tot_changed += rep["changed_codes"]
+                    tot_checked += rep["checked_codes"]
+                    by_bits[b][0] += rep["changed_codes"]
+                    by_bits[b][1] += rep["checked_codes"]
+        finally:
+            if shared_prefetcher is not None:
+                shared_prefetcher.drain()
         return {
             "changed_codes": tot_changed,
             "checked_codes": tot_checked,
+            "dirty_buckets": dirty_buckets,
+            "changed_buckets": changed_buckets,
             "flip_pct": 100.0 * tot_changed / max(1, tot_checked),
             "by_bits": {f"b{b}": round(100.0 * ch / max(1, tot), 4) for b, (ch, tot) in by_bits.items() if tot > 0},
         }

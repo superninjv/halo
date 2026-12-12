@@ -300,9 +300,14 @@ class HostBucketState:
         self.eps = float(eps)
         self.enabled: bool = True
         self.step_count: int = 0
+        self.expert_step_counts: list[int] = [0] * self.e_b
+        self.dirty_experts: list[bool] = [False] * self.e_b
+        self.nonzero_residual_experts: list[bool] = [False] * self.e_b
+        self.expert_table_hashes: list[bytes | None] = [None] * self.e_b
         self.has_grad: bool = False
         self.has_host_grad: bool = False
         self.deferred_part_mode: bool = False
+        self.active_expert_mask: list[bool] | None = None
         self.max_abs_delta_u: float = 0.0
 
         dev = torch.device(gpu_device)
@@ -402,6 +407,7 @@ class HostBucketState:
             self.host_grad_accum.zero_()
         self.has_grad = False
         self.has_host_grad = False
+        self.active_expert_mask = None
 
     def _dequant_delta_u_gpu(self, e0: int, e1: int, device: torch.device) -> torch.Tensor:
         if self.precision == "fp32":
@@ -450,6 +456,13 @@ class HostBucketState:
         svs = self.sv_s[e0:e1].to(device=device, dtype=torch.float32).unsqueeze(-1)
         return (svq * (svs / 255.0)).flatten(-2)
 
+    @staticmethod
+    def _table_digest(tbl_f: torch.Tensor) -> bytes:
+        return hashlib.blake2b(
+            tbl_f.detach().float().contiguous().cpu().view(torch.uint8).numpy().tobytes(),
+            digest_size=16,
+        ).digest()
+
     @torch.no_grad()
     def viterbi_resnap_streaming(
         self,
@@ -461,19 +474,62 @@ class HostBucketState:
         precomputed_trellis: cut_trellis.Trellis | None = None,
         chunk_e: int = 16,
         prefetcher: _ResnapH2DPrefetcher | None = None,
+        only_dirty: bool = False,
+        table_digest: bytes | None = None,
     ) -> dict[str, Any]:
         """Exact GPU Fisher-weighted Viterbi re-snap with pinned async H2D prefetch & accepted-row writeback."""
         from heal.trellis import viterbi_search_weighted
 
         if not self.enabled:
             return {"bits": self.bits, "changed_codes": 0, "checked_codes": 0, "flip_pct": 0.0}
-        dev = bucket.scale.device
+        if len(self.dirty_experts) != self.e_b:
+            self.dirty_experts = [False] * self.e_b
+        if len(self.nonzero_residual_experts) != self.e_b:
+            self.nonzero_residual_experts = [self.max_abs_delta_u > 0.0] * self.e_b
+        if len(self.expert_table_hashes) != self.e_b:
+            self.expert_table_hashes = [None] * self.e_b
+
         tbl_f = table.detach().float()
+        cur_digest = table_digest if table_digest is not None else self._table_digest(tbl_f)
+
+        # Shared table updates can make a better code exist for clean experts that already hold
+        # a nonzero residual (du == 0 experts have row_err_old == 0 and can never flip, so
+        # permanently protected/unmodified experts remain strictly untouched).
+        if only_dirty and self.max_abs_delta_u > 0.0:
+            for ei in range(self.e_b):
+                if (
+                    not self.dirty_experts[ei]
+                    and self.nonzero_residual_experts[ei]
+                    and self.expert_table_hashes[ei] != cur_digest
+                ):
+                    self.dirty_experts[ei] = True
+
+        allow = list(self.dirty_experts) if only_dirty else [True] * self.e_b
+        if self.active_expert_mask is not None:
+            allow = [a and bool(m) for a, m in zip(allow, self.active_expert_mask)]
+        if not any(allow) or self.max_abs_delta_u == 0.0:
+            if self.max_abs_delta_u == 0.0:
+                for ei, a in enumerate(allow):
+                    if a:
+                        self.dirty_experts[ei] = False
+                        self.nonzero_residual_experts[ei] = False
+                        self.expert_table_hashes[ei] = cur_digest
+            return {
+                "bits": self.bits,
+                "changed_codes": 0,
+                "checked_codes": 0,
+                "flip_pct": 0.0,
+                "accepted_rows": 0,
+                "total_rows": 0,
+            }
+        dev = bucket.scale.device
         trellis = precomputed_trellis if precomputed_trellis is not None else cut_trellis.Trellis(tbl_f)
         flat_tbl = tbl_f.reshape(-1)
         need_fisher = bool(use_fisher and self.step_count > 0)
 
-        chunks = [(e0, min(self.e_b, e0 + chunk_e)) for e0 in range(0, self.e_b, chunk_e)]
+        all_chunks = [(e0, min(self.e_b, e0 + chunk_e)) for e0 in range(0, self.e_b, chunk_e)]
+        chunks = [(e0, e1) for (e0, e1) in all_chunks if any(allow[e0:e1])]
+        partial_scan = (len(chunks) < len(all_chunks)) or (not all(allow))
         use_async_h2d = bool(dev.type == "cuda" and self.precision == "int16" and len(chunks) > 0)
         owns_prefetcher = bool(use_async_h2d and prefetcher is None)
         local_prefetcher = (
@@ -497,6 +553,7 @@ class HostBucketState:
         checked_total = 0
         accepted_rows = 0
         total_rows = 0
+        any_chunk_mutated = False
         max_du_gpu = torch.zeros((), dtype=torch.float32, device=dev)
 
         try:
@@ -554,17 +611,19 @@ class HostBucketState:
                     row_err_new = (u_target - new_u_q).square().sum(dim=-1)
 
                 accept = row_err_new < row_err_old
+                chunk_allow = allow[e0:e1]
+                eligible_rows = sum(1 for a in chunk_allow if a) * self.rows
+                if not all(chunk_allow):
+                    ex_allow = torch.tensor(chunk_allow, dtype=torch.bool, device=dev)
+                    row_allow = ex_allow.repeat_interleave(self.rows)
+                    accept = accept & row_allow
                 # Single 2-int64 sync per chunk (replaces 4 separate `.item()` / `.any()` syncs!).
                 changed_chunk_t = ((new_z != old_z) & accept[:, None]).sum(dtype=torch.int64)
                 acc_count_t = accept.sum(dtype=torch.int64)
                 chunk_changed, chunk_acc = torch.stack((changed_chunk_t, acc_count_t)).cpu().tolist()
 
-                changed_total += int(chunk_changed)
-                checked_total += int(sub_rows * self.columns)
-                accepted_rows += int(chunk_acc)
-                total_rows += sub_rows
-
                 if chunk_acc == 0:
+                    post_du = du.view(ec, self.rows, self.columns)
                     max_du_gpu = torch.maximum(max_du_gpu, du.abs().amax())
                 elif chunk_acc < sub_rows:
                     # Compact accepted-row path: pack_code + bitplane scatter + host D2H ONLY on accepted rows!
@@ -573,6 +632,7 @@ class HostBucketState:
                         windows.index_select(0, acc_idx), choice.index_select(0, acc_idx), self.bits
                     )
                     acc_idx_st = acc_idx.to(bucket.start_state.device)
+                    any_chunk_mutated = True
                     bucket.start_state[e0:e1].view(sub_rows).index_copy_(
                         0, acc_idx_st, st_acc.to(bucket.start_state.device)
                     )
@@ -593,9 +653,11 @@ class HostBucketState:
                     new_du_acc = u_new_acc - uq_acc
                     self._write_delta_u_host_rows(e0, e1, acc_idx, new_du_acc)
                     du.index_copy_(0, acc_idx, new_du_acc)
+                    post_du = du.view(ec, self.rows, self.columns)
                     max_du_gpu = torch.maximum(max_du_gpu, du.abs().amax())
                 else:
                     st, pls = cut_trellis.pack_code(windows, choice, self.bits)
+                    any_chunk_mutated = True
                     bucket.start_state[e0:e1].copy_(st.view(ec, self.rows).to(bucket.start_state.device))
                     for p_idx, pl in enumerate(pls):
                         pl_buf = getattr(bucket, f"plane_{p_idx}")
@@ -606,12 +668,28 @@ class HostBucketState:
                     u_new_target = (u_target * (1.0 - proximal_pull) + new_u_q * proximal_pull) if proximal_pull > 0.0 else u_target
                     new_du = (u_new_target - new_u_q).view(ec, self.rows, self.columns)
                     self._write_delta_u_host(e0, e1, new_du)
+                    post_du = new_du
                     max_du_gpu = torch.maximum(max_du_gpu, new_du.abs().amax())
+
+                # Commit stats, clean flags, table digests, and nonzero-residual flags ONLY after writeback succeeds.
+                changed_total += int(chunk_changed)
+                checked_total += int(eligible_rows * self.columns)
+                accepted_rows += int(chunk_acc)
+                total_rows += eligible_rows
+                nz_flags = (post_du.abs().amax(dim=(1, 2)) > 0.0).cpu().tolist()
+                for local_i, a in enumerate(chunk_allow):
+                    if a:
+                        self.dirty_experts[e0 + local_i] = False
+                        self.nonzero_residual_experts[e0 + local_i] = bool(nz_flags[local_i])
+                        self.expert_table_hashes[e0 + local_i] = cur_digest
         finally:
+            if any_chunk_mutated:
+                bucket._code_version = int(getattr(bucket, "_code_version", 0)) + 1
             if owns_prefetcher and local_prefetcher is not None:
                 local_prefetcher.drain()
 
-        self.max_abs_delta_u = float(max_du_gpu.item())
+        max_du_val = float(max_du_gpu.item())
+        self.max_abs_delta_u = max(self.max_abs_delta_u, max_du_val) if partial_scan else max_du_val
         return {
             "bits": self.bits,
             "changed_codes": changed_total,
@@ -668,6 +746,10 @@ class AsyncHostTrellisOptimizer:
             d: dict[str, Any] = {
                 "precision": st.precision,
                 "step_count": int(st.step_count),
+                "expert_step_counts": [int(x) for x in st.expert_step_counts],
+                "dirty_experts": [bool(x) for x in st.dirty_experts],
+                "nonzero_residual_experts": [bool(x) for x in st.nonzero_residual_experts],
+                "expert_table_hashes": [h.hex() if h is not None else None for h in st.expert_table_hashes],
                 "max_abs_delta_u": float(st.max_abs_delta_u),
                 "enabled": bool(st.enabled),
             }
@@ -706,11 +788,36 @@ class AsyncHostTrellisOptimizer:
                 st.m_s.copy_(d["m_s"])
                 st.sv_q.copy_(d["sv_q"])
                 st.sv_s.copy_(d["sv_s"])
+                du_ref = st.delta_u_i16
             else:
                 assert st.delta_u_f32 is not None and st.m_f32 is not None and st.v_f32 is not None
                 st.delta_u_f32.copy_(d["delta_u_f32"])
                 st.m_f32.copy_(d["m_f32"])
                 st.v_f32.copy_(d["v_f32"])
+                du_ref = st.delta_u_f32
+            saved_steps = d.get("expert_step_counts")
+            if isinstance(saved_steps, list) and len(saved_steps) == st.e_b:
+                st.expert_step_counts = [int(x) for x in saved_steps]
+            else:
+                st.expert_step_counts = [st.step_count] * st.e_b
+            saved_nz = d.get("nonzero_residual_experts")
+            if isinstance(saved_nz, list) and len(saved_nz) == st.e_b:
+                st.nonzero_residual_experts = [bool(x) for x in saved_nz]
+            elif st.max_abs_delta_u > 0.0:
+                st.nonzero_residual_experts = [bool((du_ref[ei] != 0).any().item()) for ei in range(st.e_b)]
+            else:
+                st.nonzero_residual_experts = [False] * st.e_b
+            saved_dirty = d.get("dirty_experts")
+            if isinstance(saved_dirty, list) and len(saved_dirty) == st.e_b:
+                st.dirty_experts = [bool(x) for x in saved_dirty]
+            else:
+                # Legacy checkpoint: conservatively mark every nonzero-residual expert dirty.
+                st.dirty_experts = list(st.nonzero_residual_experts)
+            saved_hashes = d.get("expert_table_hashes")
+            if isinstance(saved_hashes, list) and len(saved_hashes) == st.e_b:
+                st.expert_table_hashes = [bytes.fromhex(h) if isinstance(h, str) else None for h in saved_hashes]
+            else:
+                st.expert_table_hashes = [None] * st.e_b
 
     def wait_step(self) -> None:
         """Ensure any background CPU AdamW step has finished (must run before next D2H or Viterbi!)."""
@@ -1197,66 +1304,120 @@ class AsyncHostTrellisOptimizer:
             for idx, (bucket, st, base_lr) in enumerate(self.entries):
                 if not st.enabled or not st.has_host_grad:
                     continue
-                st.step_count += 1
-                bc1 = 1.0 - (st.beta1 ** st.step_count)
-                bc2 = 1.0 - (st.beta2 ** st.step_count)
-                step_size = float(base_lr) * float(lr_scale) / bc1
-                inv_sqrt_bc2 = 1.0 / math.sqrt(bc2)
+                mask = st.active_expert_mask
+                if mask is not None and not any(mask):
+                    st.has_host_grad = False
+                    continue
+                # Track per-expert Adam step counts so masked-out experts whose moments remain
+                # frozen receive accurate bias correction when reactivated on later steps.
+                if len(st.expert_step_counts) != st.e_b:
+                    st.expert_step_counts = [st.step_count] * st.e_b
+                if mask is None:
+                    active_flags = [True] * st.e_b
+                else:
+                    active_flags = [bool(x) for x in mask]
+                if len(st.dirty_experts) != st.e_b:
+                    st.dirty_experts = [False] * st.e_b
+                if len(st.nonzero_residual_experts) != st.e_b:
+                    st.nonzero_residual_experts = [st.max_abs_delta_u > 0.0] * st.e_b
+                for ei, keep in enumerate(active_flags):
+                    if keep:
+                        st.expert_step_counts[ei] += 1
+                        st.dirty_experts[ei] = True
+                st.step_count = max(st.expert_step_counts) if st.expert_step_counts else st.step_count
+
+                # Group contiguous active experts sharing the same step count into (e0, e1, step_c) runs.
+                runs: list[tuple[int, int, int]] = []
+                r0: int | None = None
+                r_step: int | None = None
+                for ei, keep in enumerate(active_flags):
+                    if keep:
+                        sc = st.expert_step_counts[ei]
+                        if r0 is None:
+                            r0 = ei
+                            r_step = sc
+                        elif sc != r_step:
+                            assert r_step is not None
+                            runs.append((r0, ei, r_step))
+                            r0 = ei
+                            r_step = sc
+                    elif r0 is not None:
+                        assert r_step is not None
+                        runs.append((r0, ei, r_step))
+                        r0 = None
+                        r_step = None
+                if r0 is not None:
+                    assert r_step is not None
+                    runs.append((r0, st.e_b, r_step))
 
                 need_mask = 1 if st.max_abs_delta_u > 0.5 else 0
                 ft = flat_tables_cpu[bucket.bits]
                 clip_max = float(ft.abs().max().item()) + 0.5
-                z_ptr = z_slices_cpu[idx].data_ptr() if need_mask else 0
 
-                if st.precision == "fp32":
-                    assert st.delta_u_f32 is not None and st.m_f32 is not None and st.v_f32 is not None
-                    new_max = self.lib.cpu_adamw_step_fp32(
-                        st.delta_u_f32.data_ptr(),
-                        st.m_f32.data_ptr(),
-                        st.v_f32.data_ptr(),
-                        st.host_grad_accum.data_ptr(),
-                        z_ptr,
-                        ft.data_ptr(),
-                        st.host_grad_accum.numel(),
-                        float(step_size),
-                        float(inv_sqrt_bc2),
-                        float(st.beta1),
-                        float(st.beta2),
-                        float(st.eps),
-                        float(grad_scale),
-                        float(clip_max),
-                        float(DELTA_U_MAX),
-                        need_mask,
-                    )
-                else:
-                    assert (
-                        st.delta_u_i16 is not None
-                        and st.m_q is not None
-                        and st.m_s is not None
-                        and st.sv_q is not None
-                        and st.sv_s is not None
-                    )
-                    new_max = self.lib.cpu_adamw_step_int16(
-                        st.delta_u_i16.data_ptr(),
-                        st.m_q.data_ptr(),
-                        st.m_s.data_ptr(),
-                        st.sv_q.data_ptr(),
-                        st.sv_s.data_ptr(),
-                        st.host_grad_accum.data_ptr(),
-                        z_ptr,
-                        ft.data_ptr(),
-                        int(st.n_blocks),
-                        int(st.block_size),
-                        float(step_size),
-                        float(inv_sqrt_bc2),
-                        float(st.beta1),
-                        float(st.beta2),
-                        float(st.eps),
-                        float(grad_scale),
-                        float(clip_max),
-                        float(DELTA_U_MAX),
-                        need_mask,
-                    )
+                blocks_per_expert = st.rows * (st.columns // st.block_size)
+                new_max = st.max_abs_delta_u if (mask is not None and not all(active_flags)) else 0.0
+                z_full = z_slices_cpu[idx] if need_mask else None
+
+                for e0, e1, step_c in runs:
+                    bc1 = 1.0 - (st.beta1 ** step_c)
+                    bc2 = 1.0 - (st.beta2 ** step_c)
+                    step_size = float(base_lr) * float(lr_scale) / bc1
+                    inv_sqrt_bc2 = 1.0 / math.sqrt(bc2)
+                    z_ptr = z_full[e0:e1].data_ptr() if z_full is not None else 0
+                    if st.precision == "fp32":
+                        assert st.delta_u_f32 is not None and st.m_f32 is not None and st.v_f32 is not None
+                        run_max = self.lib.cpu_adamw_step_fp32(
+                            st.delta_u_f32[e0:e1].data_ptr(),
+                            st.m_f32[e0:e1].data_ptr(),
+                            st.v_f32[e0:e1].data_ptr(),
+                            st.host_grad_accum[e0:e1].data_ptr(),
+                            z_ptr,
+                            ft.data_ptr(),
+                            st.host_grad_accum[e0:e1].numel(),
+                            float(step_size),
+                            float(inv_sqrt_bc2),
+                            float(st.beta1),
+                            float(st.beta2),
+                            float(st.eps),
+                            float(grad_scale),
+                            float(clip_max),
+                            float(DELTA_U_MAX),
+                            need_mask,
+                        )
+                    else:
+                        assert (
+                            st.delta_u_i16 is not None
+                            and st.m_q is not None
+                            and st.m_s is not None
+                            and st.sv_q is not None
+                            and st.sv_s is not None
+                        )
+                        run_max = self.lib.cpu_adamw_step_int16(
+                            st.delta_u_i16[e0:e1].data_ptr(),
+                            st.m_q[e0:e1].data_ptr(),
+                            st.m_s[e0:e1].data_ptr(),
+                            st.sv_q[e0:e1].data_ptr(),
+                            st.sv_s[e0:e1].data_ptr(),
+                            st.host_grad_accum[e0:e1].data_ptr(),
+                            z_ptr,
+                            ft.data_ptr(),
+                            int((e1 - e0) * blocks_per_expert),
+                            int(st.block_size),
+                            float(step_size),
+                            float(inv_sqrt_bc2),
+                            float(st.beta1),
+                            float(st.beta2),
+                            float(st.eps),
+                            float(grad_scale),
+                            float(clip_max),
+                            float(DELTA_U_MAX),
+                            need_mask,
+                        )
+                    if float(run_max) > 0.0:
+                        for ei in range(e0, e1):
+                            st.nonzero_residual_experts[ei] = True
+                    if float(run_max) > new_max:
+                        new_max = float(run_max)
                 st.max_abs_delta_u = float(new_max)
                 st.has_host_grad = False
         except BaseException as exc:

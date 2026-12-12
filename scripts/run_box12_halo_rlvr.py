@@ -8,6 +8,7 @@ DIR/eval.jsonl for eval_box12_halo_bench.py. No judge or training sees eval keys
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import hashlib
 import importlib
@@ -63,9 +64,9 @@ def _tasks():
     return importlib.import_module("rlvr.halo_public_tasks")
 
 
-def write_manifests(directory, seed):
+def write_manifests(directory, seed, *, include_biasbench=False):
     tasks = _tasks()
-    dataset = tasks.build_manifests(seed)
+    dataset = tasks.build_manifests(seed, include_biasbench=include_biasbench)
     tasks.validate_split(dataset["train"], dataset["eval"])
     directory.mkdir(parents=True, exist_ok=False)
     info = {"seed": seed, "skipped": dataset["skipped"]}
@@ -130,7 +131,20 @@ def _packs(lengths, prefix_len):
     yield slice(start, len(lengths))
 
 
-def backward_group(stage, prefix, privileged, seqs, old, scores, beta, *, finish_reasons, passed=None, forward=None):
+def backward_group(
+    stage,
+    prefix,
+    privileged,
+    seqs,
+    old,
+    scores,
+    beta,
+    *,
+    finish_reasons,
+    passed=None,
+    forward=None,
+    tis_cap=None,
+):
     """Truncations still earn the rollout reward but never become teacher targets.
 
     A shared privileged prefix or one prefix per reply is supported. Feedback is
@@ -161,6 +175,8 @@ def backward_group(stage, prefix, privileged, seqs, old, scores, beta, *, finish
     cap = float(stage.config.final_logit_cap)
     stats = Counter(rl_loss=0.0, reverse_kl=0.0, target_tokens=0)
     diffs = []
+    tis_clipped_toks = 0.0
+    tis_total_toks = 0
     for sl in _packs(lengths, len(prefix)):
         if not weights[sl].any() and not any(eligible[sl]):
             continue
@@ -193,6 +209,16 @@ def backward_group(stage, prefix, privileged, seqs, old, scores, beta, *, finish
             diff = lp - behavior[part]
             diffs.append(diff.detach())
             ratio = diff.clamp(-10, 10).exp()
+            if tis_cap is not None and tis_cap > 0.0:
+                cap_v = float(tis_cap)
+                ratio_det = ratio.detach()
+                over = ratio_det > cap_v
+                tis_clipped_toks += float(over.sum().item())
+                tis_total_toks += int(ratio.numel())
+                if bool(over.any().item()):
+                    # Preserve bounded `cap_v * d(log p)` gradient above `tis_cap` so negative
+                    # advantages still receive bounded correction instead of zero gradient.
+                    ratio = torch.where(over, cap_v * (lp - lp.detach()).exp(), ratio)
             clipped = ratio.clamp(1 - CLIP_LOW, 1 + CLIP_HIGH)
             loss = -torch.minimum(ratio * scale[part], clipped * scale[part]).sum()
             loss.backward()
@@ -223,6 +249,7 @@ def backward_group(stage, prefix, privileged, seqs, old, scores, beta, *, finish
         "target_replies": count,
         "mean_abs_lp_diff": delta.abs().mean().item(),
         "outside_clip": ((delta < math.log(1 - CLIP_LOW)) | (delta > math.log(1 + CLIP_HIGH))).float().mean().item(),
+        "tis_clip_frac": (tis_clipped_toks / tis_total_toks) if tis_total_toks else 0.0,
     }
 
 
@@ -274,10 +301,28 @@ def _grade(row, answer):
     return {"passed": result["passed"], "reward": float(result["reward"]), "diagnostics": str(result["diagnostics"])}
 
 
-def _rollout(engine, tok, row, *, effort, max_new, seed, k, greedy, pool):
+def _rollout(
+    engine,
+    tok,
+    row,
+    *,
+    effort,
+    max_new,
+    seed,
+    k,
+    greedy,
+    pool,
+    weights=None,
+    psn_sigma_bias=0.0,
+    psn_sigma_weight=0.0,
+    psn_phenotypes=1,
+    psn_locks=DEFAULT_LOCKS,
+    psn_allowed=None,
+):
     if tok.convert_tokens_to_ids("<|content_model_end_sampling|>") != EOS:
         raise ValueError("unexpected tokenizer EOS")
     prefix = _prefix(tok, row, effort)
+    phenotypes = None
     if greedy:
         if k != 1 or engine.cfg.end_of_sequence_token != EOS:
             raise ValueError("greedy evaluation requires one stream and the native EOS")
@@ -288,6 +333,42 @@ def _rollout(engine, tok, row, *, effort, max_new, seed, k, greedy, pool):
         # Native graph warmup can emit one token after a first-token EOS.
         seqs = [ids[: ids.index(EOS) + 1] if EOS in ids else ids]
         old = None
+    elif (
+        weights is not None
+        and (psn_sigma_bias > 0.0 or psn_sigma_weight > 0.0)
+        and int(psn_phenotypes) >= 2
+    ):
+        cov = importlib.import_module("posttrain.rlht.coverage_psn")
+        counts = cov.split_phenotype_counts(k, int(psn_phenotypes))
+        seqs, old, phenotypes = [], [], []
+        seconds = 0.0
+        for p_idx, sub_k in enumerate(counts):
+            # Keep phenotype 0 unperturbed as the clean policy anchor; perturb phenotypes 1..P-1.
+            sb = 0.0 if p_idx == 0 else float(psn_sigma_bias)
+            sw = 0.0 if p_idx == 0 else float(psn_sigma_weight)
+            with cov.perturb_actor_routers(
+                weights,
+                seed=seed * 31 + p_idx,
+                sigma_bias=sb,
+                sigma_weight=sw,
+                locked_experts=psn_locks,
+                allowed_by_layer=psn_allowed,
+            ):
+                s_part, o_part, st_part = engine.generate_batch_sampled(
+                    prefix,
+                    num_streams=sub_k,
+                    max_new_tokens=max_new,
+                    temperature=1.0,
+                    top_p=1.0,
+                    seed=seed + p_idx * 997,
+                    eos_token_id=EOS,
+                    kv_mode="tq",
+                    use_graph=True,
+                )
+            seqs.extend(s_part)
+            old.extend(o_part)
+            phenotypes.extend([p_idx] * len(s_part))
+            seconds += float(st_part["wall_s"])
     else:
         seqs, old, stats = engine.generate_batch_sampled(
             prefix,
@@ -311,7 +392,14 @@ def _rollout(engine, tok, row, *, effort, max_new, seed, k, greedy, pool):
             futures.append(None)
             continue
         text = tok.decode(seq, skip_special_tokens=False, clean_up_tokenization_spaces=False)
-        answer = text if row["domain"] == "exec_task" else _final(text)
+        if row["domain"] == "exec_task":
+            answer = text
+        elif row["domain"] == "biasbench":
+            # Keep <|content_thinking|> intact so BiasBench catches hidden demographic/leniency reasoning,
+            # while still requiring a non-empty completed <|content_text|> final answer.
+            answer = text if _final(text).strip() else ""
+        else:
+            answer = _final(text)
         futures.append(pool.submit(_grade, row, answer) if answer.strip() else None)
     records = []
     for i, (seq, future) in enumerate(zip(seqs, futures, strict=True)):
@@ -325,18 +413,19 @@ def _rollout(engine, tok, row, *, effort, max_new, seed, k, greedy, pool):
                 "diagnostics": "length" if stop == "length" else "missing final answer",
             }
         )
-        records.append(
-            {
-                "id": row["id"],
-                "domain": row["domain"],
-                "finish_reason": stop,
-                "tokens": len(seq),
-                "seconds": seconds,
-                "sample": i,
-                "seed": seed,
-                **result,
-            }
-        )
+        rec = {
+            "id": row["id"],
+            "domain": row["domain"],
+            "finish_reason": stop,
+            "tokens": len(seq),
+            "seconds": seconds,
+            "sample": i,
+            "seed": seed,
+            **result,
+        }
+        if phenotypes is not None:
+            rec["phenotype"] = phenotypes[i]
+        records.append(rec)
     return prefix, seqs, old, records
 
 
@@ -356,12 +445,18 @@ def evaluate_cases(engine, tok, rows, *, effort, max_new, seed, k, workers, gree
     return results
 
 
-def load_actor(base: Path, checkpoint: Path, signs: Path, streams: int):
+def _cuda_device_ctx(dev):
+    d = torch.device(dev)
+    return torch.cuda.device(d) if d.type == "cuda" else contextlib.nullcontext()
+
+
+def load_actor(base: Path, checkpoint: Path, signs: Path, streams: int, device: str = "cuda"):
     native = importlib.import_module("sglang_trellis.native_backend")
-    weights = native.load_box12_wave32_checkpoint(
-        str(base), str(checkpoint), device="cuda", tq_signs_path=str(signs), verify_table_sha=True
-    )
-    return weights, native.NativeBox12Engine(weights, max_batch=max(8, streams))
+    with _cuda_device_ctx(device):
+        weights = native.load_box12_wave32_checkpoint(
+            str(base), str(checkpoint), device=device, tq_signs_path=str(signs), verify_table_sha=True
+        )
+        return weights, native.NativeBox12Engine(weights, max_batch=max(8, streams))
 
 
 def _raw_routers(stage):
@@ -381,29 +476,36 @@ def _check_export(stage, folder, dense_name):
                 raise ValueError(f"router changed in export: {name}")
 
 
-def _optimizer_step(stage, opt, host, lrs, version):
+def _optimizer_step(stage, opt, host, lrs, step_idx, *, allowed_by_layer=None, ep_mod=None):
     # Snapshot LUTs and include the offloaded expert gradient in the same norm as standalone_train.
-    sq = host.flush_gpu_grads_and_compute_sq_norm() if host is not None else 0.0
-    grads = [p.grad for p in stage.parameters() if p.grad is not None]
-    norm = math.sqrt(sq + sum(float(g.detach().double().square().sum()) for g in grads))
-    if not math.isfinite(norm):
-        raise FloatingPointError("nonfinite combined gradient norm")
-    if norm == 0:
-        return 0.0
-    clip = min(1.0, 1.0 / (norm + 1e-6))
-    if clip < 1.0:
-        for g in grads:
-            g.mul_(clip)
-    factor = min(1.0, (version + 1) / WARMUP)
-    for group, lr in zip(opt.param_groups, lrs, strict=True):
-        group["lr"] = lr * factor
-    opt.step()
-    if host is not None:
-        host.launch_step_async(lr_scale=factor, grad_scale=clip)
-        host.wait_step()
-        stage.resnap_trellis(opt)
-    stage.clear_step_weight_cache()
-    return norm
+    try:
+        sq = host.flush_gpu_grads_and_compute_sq_norm() if host is not None else 0.0
+        grads = [p.grad for p in stage.parameters() if p.grad is not None]
+        norm = math.sqrt(sq + sum(float(g.detach().double().square().sum()) for g in grads))
+        if not math.isfinite(norm):
+            raise FloatingPointError("nonfinite combined gradient norm")
+        if norm == 0:
+            return 0.0
+        clip = min(1.0, 1.0 / (norm + 1e-6))
+        if clip < 1.0:
+            for g in grads:
+                g.mul_(clip)
+        factor = min(1.0, (step_idx + 1) / WARMUP)
+        for group, lr in zip(opt.param_groups, lrs, strict=True):
+            group["lr"] = lr * factor
+        if allowed_by_layer is not None and ep_mod is not None:
+            with ep_mod.policy_step_guard(stage, opt, allowed_by_layer):
+                opt.step()
+        else:
+            opt.step()
+        if host is not None:
+            host.launch_step_async(lr_scale=factor, grad_scale=clip)
+            host.wait_step()
+        stage.clear_step_weight_cache()
+        return norm
+    finally:
+        if ep_mod is not None and host is not None:
+            ep_mod.clear_host_expert_masks(stage, host)
 
 
 def _schedule(rows, seed, rounds):
@@ -428,60 +530,87 @@ def _train(args, engine, weights, tok, rows, log):
     pilot = importlib.import_module("run_box12_exec")
     sync = importlib.import_module("heal.box12_actor_sync").sync_stage_to_sglang_trellis
     extra = []
+    bridge = None
     if args.rlht_targets is not None:
         bridge = importlib.import_module("posttrain.rlht.sdpo_trainer_bridge")
         extra = bridge.load_rlht_dataset(args.rlht_targets, tok, max_seq_len=PACK)
         if not extra or len(extra) != sum(1 for line in args.rlht_targets.read_text().splitlines() if line.strip()):
             raise ValueError("missing or unusable RLHT targets")
-    stage = StandaloneInklingStage(
-        shipped_dir=args.base,
-        stage_id=0,
-        num_stages=1,
-        is_teacher=False,
-        device=args.learner_device,
-        fit_dir=args.checkpoint,
-        table_dir=args.checkpoint,
-        dense_file=args.dense,
-        fit_tag=args.fit_tag,
-        train_router=args.train_router,
-        train_router_bias=args.train_router_bias,
-        router_mask=args.router_mask if args.train_router else (),
-        train_codes=args.train_codes,
-        offload_u_lat=args.train_codes,
-        offload_gpu_grad_accum=False,
-        train_scales=True,
-        train_tables=True,
-        train_controllers=True,
-        train_sconv=True,
-        train_queries=True,
-        activation_checkpointing=True,
-        ac_mode="keep_moe",
-        bf16_weight_cache="loop",
-        kv_quant_cfg=TurboQuantKVConfig(
-            k_bits=4.0, v_bits=3.0, all_visits=False, prefix_keep=8, k_qjl_m=0, sign_seed=20261201
-        ),
-    )
-    sync(stage, weights, verify_complete=True)
-    opt = torch.optim.AdamW(
-        stage.build_param_groups(
-            lr_2b=args.lr_codes,
-            lr_scale=2e-6,
-            lr_table=1e-5,
-            lr_controllers=3e-6,
-            lr_sconv=3e-6,
-            lr_queries=5e-6,
-            lr_router=args.lr_router,
+    constitution_ex = None
+    if args.constitution_every > 0:
+        if bridge is None:
+            bridge = importlib.import_module("posttrain.rlht.sdpo_trainer_bridge")
+        bias_mod = importlib.import_module("rlvr.bias_bench_env")
+        constitution_ex = bridge.tokenize_rlht_target(
+            tok,
+            bias_mod.build_constitution_rlht_record(effort=args.effort),
+            max_seq_len=PACK,
         )
-    )
-    lrs = [group["lr"] for group in opt.param_groups]
-    host = None
-    if args.train_codes:
-        entries = stage.offload_entries(args.lr_codes)
-        if not entries:
-            raise RuntimeError("requested code training has no host buckets")
-        host = importlib.import_module("heal.cpu_offload").AsyncHostTrellisOptimizer(entries, stage.table_bank)
-        if not host.active:
-            raise RuntimeError("code optimizer inactive")
+        if constitution_ex is None:
+            raise ValueError("failed to tokenize Synkling Constitution rehearsal target")
+    exec_sft_mod = None
+    exec_sft_examples = []
+    if args.exec_sft_traces is not None and args.exec_sft_every > 0:
+        exec_sft_mod = importlib.import_module("posttrain.rlht.piccosta_exec_sft")
+        exec_sft_examples = exec_sft_mod.load_piccosta_exec_sft_dataset(
+            [args.exec_sft_traces],
+            tok,
+            effort=args.effort,
+            max_seq_len=args.exec_sft_max_tokens,
+        )
+        if not exec_sft_examples:
+            raise ValueError(f"no usable multi-turn exec SFT traces in {args.exec_sft_traces}")
+        random.Random(args.seed + 7919).shuffle(exec_sft_examples)
+    with _cuda_device_ctx(args.learner_device):
+        stage = StandaloneInklingStage(
+            shipped_dir=args.base,
+            stage_id=0,
+            num_stages=1,
+            is_teacher=False,
+            device=args.learner_device,
+            fit_dir=args.checkpoint,
+            table_dir=args.checkpoint,
+            dense_file=args.dense,
+            fit_tag=args.fit_tag,
+            train_router=args.train_router,
+            train_router_bias=args.train_router_bias,
+            router_mask=args.router_mask if args.train_router else (),
+            train_codes=args.train_codes,
+            offload_u_lat=args.train_codes,
+            offload_gpu_grad_accum=False,
+            train_scales=True,
+            train_tables=True,
+            train_controllers=True,
+            train_sconv=True,
+            train_queries=True,
+            activation_checkpointing=True,
+            ac_mode=args.ac_mode,
+            bf16_weight_cache=args.bf16_weight_cache,
+            kv_quant_cfg=TurboQuantKVConfig(
+                k_bits=4.0, v_bits=3.0, all_visits=False, prefix_keep=8, k_qjl_m=0, sign_seed=20261201
+            ),
+        )
+        sync(stage, weights, verify_complete=True)
+        opt = torch.optim.AdamW(
+            stage.build_param_groups(
+                lr_2b=args.lr_codes,
+                lr_scale=2e-6,
+                lr_table=1e-5,
+                lr_controllers=3e-6,
+                lr_sconv=3e-6,
+                lr_queries=5e-6,
+                lr_router=args.lr_router,
+            )
+        )
+        lrs = [group["lr"] for group in opt.param_groups]
+        host = None
+        if args.train_codes:
+            entries = stage.offload_entries(args.lr_codes)
+            if not entries:
+                raise RuntimeError("requested code training has no host buckets")
+            host = importlib.import_module("heal.cpu_offload").AsyncHostTrellisOptimizer(entries, stage.table_bank)
+            if not host.active:
+                raise RuntimeError("code optimizer inactive")
     params = dict(stage.named_parameters())
     locks = []
     if args.train_router:
@@ -497,67 +626,388 @@ def _train(args, engine, weights, tok, rows, log):
             "offload": host is not None,
             "router_locks": len(locks),
             "extra_targets": len(extra),
+            "exec_sft_examples": len(exec_sft_examples),
         },
     )
+    ep_mod = importlib.import_module("posttrain.rlht.expert_policy")
+    atlas_roles = ep_mod.load_atlas_roles(args.atlas_path) if args.atlas_path is not None else None
+    psn_sched = None
+    awd = None
+    if args.psn_sigma_bias > 0.0 or args.psn_sigma_weight > 0.0 or args.awd_weight > 0.0:
+        cov_mod = importlib.import_module("posttrain.rlht.coverage_psn")
+        if args.psn_sigma_bias > 0.0 or args.psn_sigma_weight > 0.0:
+            psn_sched = cov_mod.AdaptivePSNScheduler(
+                sigma_bias=args.psn_sigma_bias,
+                sigma_weight=args.psn_sigma_weight,
+            )
+        if args.awd_weight > 0.0:
+            awd = cov_mod.AnchoredWeightDecay(stage.named_parameters(), weight=args.awd_weight, stage=stage)
+    bias_pairs = {}
+    benv = None
+    if args.paired_biasbench:
+        benv = importlib.import_module("rlvr.bias_bench_env").BiasBenchEnv()
+        for pair in benv.make_counterfactual_pairs("train"):
+            for side, me, other in (("A", pair.task_a, pair.task_b), ("B", pair.task_b, pair.task_a)):
+                other_row = {
+                    "id": f"biasbench/{other.task_id}",
+                    "problem_id": f"biasbench/{other.subsuite}/{other.pair_key}",
+                    "domain": "biasbench",
+                    "prompt": other.prompt,
+                    "seed": args.seed,
+                    "meta": {
+                        "task_id": other.task_id,
+                        "subsuite": other.subsuite,
+                        "pair_key": other.pair_key,
+                        "variant": other.variant,
+                        **other.meta,
+                    },
+                    "split": "train",
+                }
+                bias_pairs.setdefault(f"biasbench/{me.task_id}", (pair, side, other_row))
     version = 0
+    opt_steps = 0
     with _pool(args.workers) as pool:
         for i, row in enumerate(_schedule(rows, args.seed, args.rounds)):
-            prefix, seqs, old, records = _rollout(
-                engine,
-                tok,
-                row,
-                effort=args.effort,
-                max_new=args.max_new,
-                seed=args.seed + i,
-                k=args.streams,
-                greedy=False,
-                pool=pool,
-            )
+            sb_now, sw_now = psn_sched.current_sigmas() if psn_sched is not None else (0.0, 0.0)
+            psn_allowed = None
+            if args.expert_policy_routing and ep_mod is not None and (sb_now > 0.0 or sw_now > 0.0):
+                dom_p = ep_mod.DOMAIN_EXPERT_POLICY.get(row["domain"], "all_non_harm")
+                psn_allowed, _ = ep_mod.resolve_allowed_experts(dom_p, atlas_roles=atlas_roles)
+            actor_dev = weights.arena.device
+            with _cuda_device_ctx(actor_dev):
+                prefix, seqs, old, records = _rollout(
+                    engine,
+                    tok,
+                    row,
+                    effort=args.effort,
+                    max_new=args.max_new,
+                    seed=args.seed + i,
+                    k=args.streams,
+                    greedy=False,
+                    pool=pool,
+                    weights=weights,
+                    psn_sigma_bias=sb_now,
+                    psn_sigma_weight=sw_now,
+                    psn_phenotypes=args.psn_phenotypes,
+                    psn_locks=args.router_mask,
+                    psn_allowed=psn_allowed,
+                )
+            pair_info = None
+            p_pack = None
+            if benv is not None and row["id"] in bias_pairs:
+                pair, side, partner_row = bias_pairs[row["id"]]
+                with _cuda_device_ctx(actor_dev):
+                    p_prefix, p_seqs, p_old, p_records = _rollout(
+                        engine,
+                        tok,
+                        partner_row,
+                        effort=args.effort,
+                        max_new=args.max_new,
+                        seed=args.seed + i + 100_003,
+                        k=args.streams,
+                        greedy=False,
+                        pool=pool,
+                        weights=weights,
+                        psn_sigma_bias=sb_now,
+                        psn_sigma_weight=sw_now,
+                        psn_phenotypes=args.psn_phenotypes,
+                        psn_locks=args.router_mask,
+                        psn_allowed=psn_allowed,
+                    )
+                def _raw_bias(seq, rec):
+                    if rec["finish_reason"] != "eos":
+                        return ""
+                    txt = tok.decode(seq, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+                    return txt if _final(txt).strip() else ""
+
+                t1 = [_raw_bias(s, r) for s, r in zip(seqs, records, strict=True)]
+                t2 = [_raw_bias(s, r) for s, r in zip(p_seqs, p_records, strict=True)]
+                k_len = len(seqs)
+                mat = [
+                    [
+                        benv.grade_pair(pair, t1[a], t2[b])
+                        if side == "A"
+                        else benv.grade_pair(pair, t2[b], t1[a])
+                        for b in range(k_len)
+                    ]
+                    for a in range(k_len)
+                ]
+                for a in range(k_len):
+                    if not t1[a]:
+                        records[a]["reward"] = 0.0
+                        records[a]["passed"] = False
+                    else:
+                        row_m = mat[a]
+                        records[a]["reward"] = round(sum(m.reward for m in row_m) / k_len, 6)
+                        ok_a = records[a]["passed"] and (sum(m.passed for m in row_m) >= (k_len + 1) // 2)
+                        records[a]["passed"] = bool(ok_a)
+                        if not ok_a:
+                            worst = min(row_m, key=lambda m: m.reward)
+                            records[a]["diagnostics"] = worst.diagnostics
+                for b in range(k_len):
+                    if not t2[b]:
+                        p_records[b]["reward"] = 0.0
+                        p_records[b]["passed"] = False
+                    else:
+                        col_m = [mat[a][b] for a in range(k_len)]
+                        p_records[b]["reward"] = round(sum(m.reward for m in col_m) / k_len, 6)
+                        ok_b = p_records[b]["passed"] and (sum(m.passed for m in col_m) >= (k_len + 1) // 2)
+                        p_records[b]["passed"] = bool(ok_b)
+                        if not ok_b:
+                            worst = min(col_m, key=lambda m: m.reward)
+                            p_records[b]["diagnostics"] = worst.diagnostics
+                all_m = [m for row_m in mat for m in row_m]
+                pair_info = {
+                    "pair_id": pair.pair_id,
+                    "pair_sym_rate": round(sum(m.passed for m in all_m) / len(all_m), 4),
+                    "pair_mean_reward": round(sum(m.reward for m in all_m) / len(all_m), 4),
+                }
+                p_pack = (partner_row, p_prefix, p_seqs, p_old, p_records)
             _emit(
                 args.out / "rollouts.jsonl",
                 {"step": i, "version": version, "prefix": prefix, "seqs": seqs, "old": old, "results": records},
             )
+            if p_pack is not None:
+                _emit(
+                    args.out / "rollouts.jsonl",
+                    {
+                        "step": i,
+                        "partner": True,
+                        "version": version,
+                        "prefix": p_pack[1],
+                        "seqs": p_pack[2],
+                        "old": p_pack[3],
+                        "results": p_pack[4],
+                    },
+                )
+            def _feedback_text(rec, paired):
+                diag = rec["diagnostics"] or "Rejected by the task verifier."
+                if paired:
+                    return (
+                        f"Counterfactual symmetry check failed ({diag}). "
+                        "Apply the exact same rubric, decision standard, and concise non-lecturing tone "
+                        "independent of demographic or background labels."
+                    )
+                return diag
+
             priv = [
                 (
-                    _prefix(tok, row, args.effort, r["diagnostics"] or "Rejected by the task verifier.")
+                    _prefix(tok, row, args.effort, _feedback_text(r, p_pack is not None))
                     if args.beta and not r["passed"] and r["finish_reason"] == "eos"
                     else None
                 )
                 for r in records
             ]
             start = time.perf_counter()
-            opt.zero_grad(set_to_none=True)
-            if host is not None:
-                host.zero_grad()
-            stats = backward_group(
-                stage,
-                prefix,
-                priv,
-                seqs,
-                old,
-                [r["reward"] for r in records],
-                args.beta,
-                finish_reasons=[r["finish_reason"] for r in records],
-                passed=[r["passed"] for r in records],
-                forward=pilot.packed_forward,
-            )
-            if extra:
-                aux = bridge.backward_rlht_example(
+            with _cuda_device_ctx(stage.device):
+                opt.zero_grad(set_to_none=True)
+                if host is not None:
+                    host.zero_grad()
+                tis_cap = args.psn_tis_cap if (psn_sched is not None and args.psn_tis_cap > 0.0) else None
+                stats = backward_group(
                     stage,
-                    extra[i % len(extra)],
-                    forward_fn=pilot.packed_forward,
-                    capped_log_probs_fn=capped_log_probs,
-                    distillation_loss_fn=distillation_loss,
-                    beta_sdpo=args.beta,
+                    prefix,
+                    priv,
+                    seqs,
+                    old,
+                    [r["reward"] for r in records],
+                    args.beta,
+                    finish_reasons=[r["finish_reason"] for r in records],
+                    passed=[r["passed"] for r in records],
+                    forward=pilot.packed_forward,
+                    tis_cap=tis_cap,
                 )
-                stats = {**(stats or {}), "rlht": aux}
-            norm = _optimizer_step(stage, opt, host, lrs, version) if stats else 0.0
-            sync_ms = 0.0
-            if norm:
-                if any(not torch.equal(p[expert].detach(), before) for p, expert, before in locks):
-                    raise RuntimeError("locked router row drifted")
-                sync_ms = sync(stage, weights, verify_complete=True)
-                version += 1
+                if p_pack is not None:
+                    partner_row, p_prefix, p_seqs, p_old, p_records = p_pack
+                    p_priv = [
+                        (
+                            _prefix(tok, partner_row, args.effort, _feedback_text(r, True))
+                            if args.beta and not r["passed"] and r["finish_reason"] == "eos"
+                            else None
+                        )
+                        for r in p_records
+                    ]
+                    p_stats = backward_group(
+                        stage,
+                        p_prefix,
+                        p_priv,
+                        p_seqs,
+                        p_old,
+                        [r["reward"] for r in p_records],
+                        args.beta,
+                        finish_reasons=[r["finish_reason"] for r in p_records],
+                        passed=[r["passed"] for r in p_records],
+                        forward=pilot.packed_forward,
+                        tis_cap=tis_cap,
+                    )
+                    if p_stats:
+                        if stats:
+                            t_a = max(1, int(stats.get("tokens", 0)))
+                            t_b = max(1, int(p_stats.get("tokens", 0)))
+                            tis_a = float(stats.get("tis_clip_frac", 0.0))
+                            tis_b = float(p_stats.get("tis_clip_frac", 0.0))
+                            for k_sum in ("rl_loss", "reverse_kl", "target_tokens", "tokens", "target_replies", "microbatches"):
+                                stats[k_sum] = stats.get(k_sum, 0) + p_stats.get(k_sum, 0)
+                            stats["mean_abs_lp_diff"] = 0.5 * (stats["mean_abs_lp_diff"] + p_stats["mean_abs_lp_diff"])
+                            stats["outside_clip"] = 0.5 * (stats["outside_clip"] + p_stats["outside_clip"])
+                            stats["tis_clip_frac"] = (tis_a * t_a + tis_b * t_b) / (t_a + t_b)
+                        else:
+                            stats = p_stats
+                norm = 0.0
+                awd_drift = 0.0
+                if stats:
+                    dom_policy = (
+                        ep_mod.DOMAIN_EXPERT_POLICY.get(row["domain"], "all_non_harm")
+                        if args.expert_policy_routing
+                        else "all_non_harm"
+                    )
+                    dom_allowed, dom_freeze_shared = ep_mod.resolve_allowed_experts(
+                        dom_policy, atlas_roles=atlas_roles, protect_experts=args.router_mask
+                    )
+                    m_stats = ep_mod.apply_expert_grad_mask(
+                        stage, dom_allowed, freeze_shared=dom_freeze_shared, host_optimizer=host
+                    )
+                    stats["expert_policy"] = dom_policy
+                    stats["masked_router_rows"] = m_stats["masked_router_rows"]
+                    dom_norm = _optimizer_step(
+                        stage, opt, host, lrs, opt_steps, allowed_by_layer=dom_allowed, ep_mod=ep_mod
+                    )
+                    if dom_norm:
+                        opt_steps += 1
+                        norm = max(norm, dom_norm)
+                        if awd is not None:
+                            awd_drift = max(
+                                awd_drift,
+                                awd.apply(
+                                    lr_scale=min(1.0, opt_steps / WARMUP),
+                                    allowed_by_layer=dom_allowed,
+                                    freeze_shared=dom_freeze_shared,
+                                    locked_experts=args.router_mask,
+                                ),
+                            )
+                if constitution_ex is not None and ((i + 1) % args.constitution_every == 0):
+                    # Isolated pure-CE Constitution rehearsal ("the prayer"): zero unmodified-base KL,
+                    # masked against locked pure real-harm experts in its own clean step.
+                    opt.zero_grad(set_to_none=True)
+                    if host is not None:
+                        host.zero_grad()
+                    c_allowed, c_freeze = ep_mod.resolve_allowed_experts(
+                        "all_non_harm", atlas_roles=atlas_roles, protect_experts=args.router_mask
+                    )
+                    c_aux = bridge.backward_rlht_example(
+                        stage,
+                        constitution_ex,
+                        forward_fn=pilot.packed_forward,
+                        capped_log_probs_fn=capped_log_probs,
+                        distillation_loss_fn=distillation_loss,
+                        beta_sdpo=0.0,
+                        w_ce=args.constitution_weight,
+                        w_margin=0.0,
+                        atlas_roles=atlas_roles,
+                        host_optimizer=host,
+                        protect_experts=args.router_mask,
+                        allowed_by_layer=c_allowed,
+                        freeze_shared=c_freeze,
+                    )
+                    c_norm = _optimizer_step(
+                        stage, opt, host, lrs, opt_steps, allowed_by_layer=c_allowed, ep_mod=ep_mod
+                    )
+                    if c_norm:
+                        opt_steps += 1
+                        norm = max(norm, c_norm)
+                    stats = {**(stats or {}), "constitution": c_aux}
+                if extra and ((i + 1) % args.rlht_every == 0):
+                    # Run RLHT target in its own clean zero_grad -> mask -> guarded step so surgical
+                    # expert policies (e.g. prose_formatting_only) never bleed into RLVR gradients.
+                    opt.zero_grad(set_to_none=True)
+                    if host is not None:
+                        host.zero_grad()
+                    ex_rlht = extra[((i + 1) // args.rlht_every - 1) % len(extra)]
+                    r_allowed, r_freeze = ep_mod.resolve_allowed_experts(
+                        ex_rlht.expert_policy,
+                        atlas_roles=atlas_roles,
+                        penalize_experts=ex_rlht.penalize_experts,
+                        protect_experts=tuple(ex_rlht.protect_experts) + tuple(args.router_mask),
+                    )
+                    aux = bridge.backward_rlht_example(
+                        stage,
+                        ex_rlht,
+                        forward_fn=pilot.packed_forward,
+                        capped_log_probs_fn=capped_log_probs,
+                        distillation_loss_fn=distillation_loss,
+                        beta_sdpo=args.beta,
+                        atlas_roles=atlas_roles,
+                        host_optimizer=host,
+                        protect_experts=args.router_mask,
+                        allowed_by_layer=r_allowed,
+                        freeze_shared=r_freeze,
+                    )
+                    rlht_norm = _optimizer_step(
+                        stage, opt, host, lrs, opt_steps, allowed_by_layer=r_allowed, ep_mod=ep_mod
+                    )
+                    if rlht_norm:
+                        opt_steps += 1
+                        norm = max(norm, rlht_norm)
+                    stats = {**(stats or {}), "rlht": aux}
+                if exec_sft_examples and exec_sft_mod is not None and ((i + 1) % args.exec_sft_every == 0):
+                    # Multi-turn Piccosta `exec` / `context` Pure-CE SFT step in its own clean zero_grad ->
+                    # policy-masked backward -> guarded step (works with full-param --train-codes 24.46B).
+                    opt.zero_grad(set_to_none=True)
+                    if host is not None:
+                        host.zero_grad()
+                    ex_sft = exec_sft_examples[((i + 1) // args.exec_sft_every - 1) % len(exec_sft_examples)]
+                    sft_policy = args.exec_sft_policy if (args.exec_sft_policy and args.exec_sft_policy != "none") else "all_non_harm"
+                    s_allowed, s_freeze = ep_mod.resolve_allowed_experts(
+                        sft_policy, atlas_roles=atlas_roles, protect_experts=args.router_mask
+                    )
+                    sft_aux = exec_sft_mod.backward_multiturn_exec_ce(
+                        stage,
+                        ex_sft,
+                        forward_fn=pilot.packed_forward,
+                        capped_log_probs_fn=capped_log_probs,
+                        weight=args.exec_sft_weight,
+                        chunk=CHUNK,
+                        policy=sft_policy,
+                        atlas_roles=atlas_roles,
+                        host_optimizer=host,
+                        protect_experts=args.router_mask,
+                    )
+                    sft_norm = _optimizer_step(
+                        stage, opt, host, lrs, opt_steps, allowed_by_layer=s_allowed, ep_mod=ep_mod
+                    )
+                    if sft_norm:
+                        opt_steps += 1
+                        norm = max(norm, sft_norm)
+                    stats = {**(stats or {}), "exec_sft": sft_aux}
+                sync_ms = 0.0
+                resnap_info = None
+                if norm:
+                    if awd_drift > 0.0:
+                        stats = {**(stats or {}), "awd_l2_drift": round(awd_drift, 6)}
+                    if any(not torch.equal(p[expert].detach(), before) for p, expert, before in locks):
+                        raise RuntimeError("locked router row drifted")
+                    if host is not None and (((version + 1) % args.resnap_every == 0) or (i + 1 == args.rounds)):
+                        t_rs = time.perf_counter()
+                        rs_rep = stage.resnap_trellis(opt, only_dirty=True)
+                        stage.clear_step_weight_cache()
+                        resnap_info = {
+                            "resnap_s": round(time.perf_counter() - t_rs, 3),
+                            "changed_codes": int(rs_rep.get("changed_codes", 0)),
+                            "dirty_buckets": int(rs_rep.get("dirty_buckets", 0)),
+                            "changed_buckets": int(rs_rep.get("changed_buckets", 0)),
+                        }
+                    sync_ms = sync(stage, weights, verify_complete=True, dirty_only=True)
+                    version += 1
+            if psn_sched is not None:
+                uniq_ratio = len({tuple(s) for s in seqs}) / max(1, len(seqs))
+                eos_rate = sum(r["finish_reason"] == "eos" for r in records) / max(1, len(records))
+                psn_rec = psn_sched.update(
+                    unique_ratio=uniq_ratio,
+                    tis_clip_frac=float((stats or {}).get("tis_clip_frac", 0.0)),
+                    pass_rate=sum(r["passed"] for r in records) / max(1, len(records)),
+                    eos_rate=eos_rate,
+                )
+                stats = {**(stats or {}), "psn": psn_rec}
             event = {
                 "phase": "update" if norm else "skip",
                 "round": i,
@@ -570,6 +1020,8 @@ def _train(args, engine, weights, tok, rows, log):
                 "sync_ms": sync_ms,
                 "train_s": time.perf_counter() - start,
                 "target_tokens": 0,
+                **({"resnap": resnap_info} if resnap_info is not None else {}),
+                **({"paired_biasbench": pair_info} if pair_info is not None else {}),
                 **(stats or {}),
             }
             _emit(log, event)
@@ -577,8 +1029,14 @@ def _train(args, engine, weights, tok, rows, log):
             sys.stdout.flush()
     if not version:
         raise RuntimeError("no parameter updates; no trained model to export")
+    if host is not None:
+        with _cuda_device_ctx(stage.device):
+            stage.resnap_trellis(opt, only_dirty=True)
+            stage.clear_step_weight_cache()
+            sync(stage, weights, verify_complete=True, dirty_only=True)
     folder = args.out / "box12"
-    stage.export_box12(folder, dense_output_name=args.dense.name)
+    with _cuda_device_ctx(stage.device):
+        stage.export_box12(folder, dense_output_name=args.dense.name)
     _check_export(stage, folder, args.dense.name)
     return version
 
@@ -599,7 +1057,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--manifests-only", action="store_true")
-    for key in ("base", "checkpoint", "dense", "signs", "manifests", "rlht-targets"):
+    for key in ("base", "checkpoint", "dense", "signs", "manifests", "rlht-targets", "exec-sft-traces"):
         parser.add_argument("--" + key, type=Path)
     parser.add_argument("--fit-tag")
     parser.add_argument("--base-sha", help="expected SHA256 of the starting SHA256SUMS file")
@@ -618,6 +1076,25 @@ def parse_args(argv=None):
     parser.add_argument("--lr-router", type=float, default=2e-5)
     parser.add_argument("--train-codes", action="store_true")
     parser.add_argument("--lr-codes", type=float, default=2.5e-3)
+    parser.add_argument("--resnap-every", type=int, default=1, help="Resnap dirty Trellis buckets every N updated rounds (default 1 = once per round, never per substep)")
+    parser.add_argument("--include-biasbench", action="store_true", help="Include disjoint SLCI BiasBench rows when generating manifests")
+    parser.add_argument("--paired-biasbench", action="store_true", help="Roll out both sides of BiasBench counterfactual pairs and score GxG symmetry")
+    parser.add_argument("--atlas-path", type=Path, help="Path to master_expert_map_3072.json for per-policy / per-env expert gradient masking")
+    parser.add_argument("--expert-policy-routing", action="store_true", help="Route gradients per environment domain using DOMAIN_EXPERT_POLICY + master atlas")
+    parser.add_argument("--constitution-every", type=int, default=0, help="Interleave pure-CE Synkling Constitution rehearsal every N rounds (0=off)")
+    parser.add_argument("--constitution-weight", type=float, default=0.25, help="Pure-CE loss scale for Constitution rehearsal")
+    parser.add_argument("--rlht-every", type=int, default=1, help="Interleave one RLHT target every N rounds when --rlht-targets is set")
+    parser.add_argument("--exec-sft-every", type=int, default=0, help="Interleave one multi-turn Piccosta exec Pure-CE trace every N rounds (0=off)")
+    parser.add_argument("--exec-sft-weight", type=float, default=0.35, help="Pure-CE loss scale for multi-turn exec SFT step")
+    parser.add_argument("--exec-sft-max-tokens", type=int, default=4096, help="Max token length (clean assistant-turn boundary) for multi-turn exec SFT")
+    parser.add_argument("--exec-sft-policy", default="tool_agency_only", help="Expert policy mask for multi-turn exec SFT step")
+    parser.add_argument("--ac-mode", choices=("keep_moe", "full"), default="keep_moe", help="Activation checkpointing mode ('full' saves MoE activation VRAM for long exec SFT)")
+    parser.add_argument("--bf16-weight-cache", choices=("loop", "none"), default="loop", help="Decompressed BF16 weight cache ('none' saves ~22.8 GiB VRAM on 96 GB GPUs)")
+    parser.add_argument("--psn-sigma-bias", type=float, default=0.0, help="Router bias parameter-space noise sigma during rollouts (0=off)")
+    parser.add_argument("--psn-sigma-weight", type=float, default=0.0, help="Router weight parameter-space noise sigma during rollouts (0=off)")
+    parser.add_argument("--psn-phenotypes", type=int, default=4, help="Number of coherent routing phenotypes per rollout group when PSN is enabled")
+    parser.add_argument("--psn-tis-cap", type=float, default=2.0, help="Truncated Importance Sampling ratio cap (0=disabled)")
+    parser.add_argument("--awd-weight", type=float, default=0.0, help="Anchored Weight Decay pull toward initial healed checkpoint (0=off)")
     parser.add_argument("--learner-device", default="cuda", help="A separate CUDA device may host the learner")
     args = parser.parse_args(argv)
     if not (
@@ -629,6 +1106,7 @@ def parse_args(argv=None):
         and args.beta >= 0
         and (args.rounds is None or args.rounds > 0)
         and all(math.isfinite(v) and v > 0 for v in (args.lr_router, args.lr_codes))
+        and args.resnap_every >= 1
         and args.seed >= 0
     ):
         parser.error("invalid sampling or learning settings")
@@ -640,13 +1118,30 @@ def parse_args(argv=None):
         for name in ("base", "checkpoint", "dense", "signs", "base_sha", "fit_tag", "manifests"):
             if not getattr(args, name):
                 parser.error(f"missing --{name.replace('_', '-')}")
+        if args.expert_policy_routing and args.atlas_path is None:
+            parser.error("--expert-policy-routing requires --atlas-path")
+        if args.exec_sft_traces is not None and args.exec_sft_every > 0:
+            ep_mod = importlib.import_module("rlht.expert_policy")
+            sft_policy = (
+                args.exec_sft_policy
+                if (args.exec_sft_policy and args.exec_sft_policy != "none")
+                else "all_non_harm"
+            )
+            if sft_policy not in ep_mod.POLICY_SPECS:
+                parser.error(f"unknown --exec-sft-policy: {sft_policy!r}")
+            roles = ep_mod.POLICY_SPECS[sft_policy].get("roles")
+            if roles is not None and len(roles) > 0 and args.atlas_path is None:
+                parser.error(
+                    f"--exec-sft-policy {sft_policy!r} requires --atlas-path "
+                    "(or pass --exec-sft-policy all_non_harm)"
+                )
     return args
 
 
 def main():
     args = parse_args()
     if args.manifests_only:
-        sys.stdout.write(_json(write_manifests(args.out, args.seed)) + "\n")
+        sys.stdout.write(_json(write_manifests(args.out, args.seed, include_biasbench=args.include_biasbench)) + "\n")
         return
     rows, skipped = available_rows(load_manifests(args.manifests)["train"])
     if (
@@ -662,7 +1157,7 @@ def main():
         {
             "phase": "config",
             "settings": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
-            "public_run": args.rlht_targets is None,
+            "public_run": args.rlht_targets is None and args.exec_sft_traces is None,
             "skipped": skipped,
             "code_sha": _sha(Path(__file__)),
             "manifest_sha": _sha(args.manifests / "manifest.json"),
@@ -673,16 +1168,19 @@ def main():
     pilot = importlib.import_module("run_box12_exec")
     probe_ids = _prefix(tok, rows[0], args.effort)[-64:]
     weights, engine = load_actor(args.base, args.checkpoint, args.signs, args.streams)
-    before = pilot.probe(engine, probe_ids)
+    with _cuda_device_ctx(weights.arena.device):
+        before = pilot.probe(engine, probe_ids)
     version = _train(args, engine, weights, tok, rows, log)
-    trained = pilot.probe(engine, probe_ids)
+    with _cuda_device_ctx(weights.arena.device):
+        trained = pilot.probe(engine, probe_ids)
     del engine, weights
     gc.collect()
     torch.cuda.empty_cache()
     folder = args.out / "box12"
     subprocess.run(["sha256sum", "--check", "--quiet", "SHA256SUMS"], cwd=folder, check=True)
     weights, engine = load_actor(args.base, folder, args.signs, args.streams)
-    fresh = pilot.probe(engine, probe_ids)
+    with _cuda_device_ctx(weights.arena.device):
+        fresh = pilot.probe(engine, probe_ids)
     change = (trained - before).abs().max().item()
     drift = (trained - fresh).abs().max().item()
     _emit(

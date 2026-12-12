@@ -162,19 +162,40 @@ class SandboxInfrastructureError(RuntimeError):
     """The verifier could not start. No candidate outcome should be recorded."""
 
 
-def python_mounts() -> tuple[pathlib.Path, ...]:
-    """Only mount the active environment and its interpreter, never PATH parents.
+def _alternatives_symlinks() -> list[tuple[str, str]]:
+    """Return virtual (--symlink target link_path) pairs when Debian/Ubuntu binaries route via /etc/alternatives."""
+    out: list[tuple[str, str]] = []
+    seen_links: set[str] = set()
+    for start in ("/usr/bin/python3", "/usr/bin/cc", "/usr/bin/c++"):
+        cur = pathlib.Path(start)
+        seen: set[pathlib.Path] = set()
+        while cur.is_symlink() and cur not in seen:
+            seen.add(cur)
+            raw = os.readlink(cur)
+            nxt = pathlib.Path(raw) if os.path.isabs(raw) else pathlib.Path(os.path.abspath(cur.parent / raw))
+            if cur.parent == pathlib.Path("/etc/alternatives") and str(cur) not in seen_links:
+                seen_links.add(str(cur))
+                out.append((str(nxt.resolve()), str(cur)))
+            cur = nxt
+    return out
 
-    uv's venv Python can name a *second* symlink (the minor-version alias).
-    realpath alone skips the path that the kernel must first traverse.
+
+def python_mounts() -> tuple[pathlib.Path, ...]:
+    """Only mount the active environment and every symlink hop along its chain, never PATH parents.
+
+    uv's venv Python can traverse multiple symlinks (e.g. python3 -> python -> minor-version alias -> real binary).
+    Walking every symlink hop ensures the kernel can traverse the whole chain inside bwrap.
     """
-    exe = pathlib.Path(sys.executable)
-    roots = [pathlib.Path(sys.prefix), pathlib.Path(sys.base_prefix), exe.resolve().parent.parent]
-    if exe.is_symlink():
-        target = pathlib.Path(os.readlink(exe))
+    cur = pathlib.Path(sys.executable)
+    roots = [pathlib.Path(sys.prefix), pathlib.Path(sys.base_prefix), cur.resolve().parent.parent]
+    seen: set[pathlib.Path] = set()
+    while cur.is_symlink() and cur not in seen:
+        seen.add(cur)
+        target = pathlib.Path(os.readlink(cur))
         if not target.is_absolute():
-            target = pathlib.Path(os.path.abspath(exe.parent / target))
+            target = pathlib.Path(os.path.abspath(cur.parent / target))
         roots.append(target.parent.parent)
+        cur = target
     forbidden = {pathlib.Path("/"), pathlib.Path.home(), pathlib.Path.home() / ".local"}
     return tuple(dict.fromkeys(p for p in roots if p.resolve() not in forbidden and (p / "bin").is_dir()))
 
@@ -200,6 +221,22 @@ def _runtime(argv: Sequence[str], env: dict[str, str]) -> list[str]:
         # A tool shim may itself live in ~/.local/bin. Bind just that executable.
         if cmd.is_absolute() and cmd.is_file():
             mounts.append(str(cmd))
+    if cmd.name == "go":
+        # Trimmed Debian/Ubuntu go binaries require GOROOT when invoked under --clearenv.
+        go_bin = cmd if cmd.is_absolute() else pathlib.Path(shutil.which("go") or "")
+        goroot_raw = env.get("GOROOT") or os.environ.get("GOROOT")
+        if not goroot_raw and go_bin.is_file():
+            cand = go_bin.resolve().parent.parent
+            if (cand / "src").is_dir() or (cand / "pkg").is_dir():
+                goroot_raw = str(cand)
+        if goroot_raw:
+            goroot = pathlib.Path(goroot_raw).resolve()
+            env["GOROOT"] = str(goroot)
+            forbidden = {pathlib.Path("/"), home, home / ".local"}
+            if not str(goroot).startswith("/usr/") and goroot not in forbidden:
+                mounts.append(str(goroot))
+        env.setdefault("GOCACHE", f"{env['TMPDIR']}/gocache")
+        env.setdefault("GOPATH", f"{env['HOME']}/go")
     # Resolve /bin on usr-merged hosts: clang locates its C++ headers relative to argv[0].
     bins.extend(str(pathlib.Path(p).resolve()) for p in os.defpath.split(os.pathsep))
     env["PATH"] = os.pathsep.join(dict.fromkeys(bins))
@@ -240,6 +277,7 @@ class SandboxRunner:
         self.taskset_path = shutil.which("taskset")
         self.gnu_time_path = "/usr/bin/time" if os.path.isfile("/usr/bin/time") else None
         self._bwrap_usable: bool | None = None
+        self._bwrap_mount_proc: bool = True
 
     def probe_bwrap(self) -> bool:
         """Check once whether bubblewrap can mount a minimal jail on this kernel."""
@@ -248,17 +286,29 @@ class SandboxRunner:
         if not self.bwrap_path:
             self._bwrap_usable = False
             return False
-        cmd = [self.bwrap_path, "--unshare-all", "--die-with-parent"]
-        for p in _DEFAULT_RO_BINDS:
-            if os.path.exists(p):
-                cmd.extend(["--ro-bind", p, p])
-        cmd.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--", "/bin/true"])
-        try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=5.0, check=False)
-            self._bwrap_usable = proc.returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            self._bwrap_usable = False
-        return self._bwrap_usable
+        for mount_proc in (True, False):
+            ns_flags = (
+                ["--unshare-all"]
+                if mount_proc
+                else ["--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-net", "--unshare-uts"]
+            )
+            cmd = [self.bwrap_path, *ns_flags, "--die-with-parent"]
+            for p in _DEFAULT_RO_BINDS:
+                if os.path.exists(p):
+                    cmd.extend(["--ro-bind", p, p])
+            if mount_proc:
+                cmd.extend(["--proc", "/proc"])
+            cmd.extend(["--dev", "/dev", "--tmpfs", "/tmp", "--", "/bin/true"])
+            try:
+                proc = subprocess.run(cmd, capture_output=True, timeout=5.0, check=False)
+                if proc.returncode == 0:
+                    self._bwrap_usable = True
+                    self._bwrap_mount_proc = mount_proc
+                    return True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        self._bwrap_usable = False
+        return False
 
     def use_bwrap(self) -> bool:
         """A missing sandbox is a setup error, not a candidate failure."""
@@ -314,7 +364,7 @@ class SandboxRunner:
 
         rusage_pipe: tuple[int, int] | None = None
         payload_argv: list[str] = list(argv)
-        if measure_rusage and self.gnu_time_path:
+        if measure_rusage and self.gnu_time_path and (not use_bwrap or self._bwrap_mount_proc):
             r_fd, w_fd = os.pipe()
             os.set_inheritable(w_fd, True)
             rusage_pipe = (r_fd, w_fd)
@@ -339,7 +389,11 @@ class SandboxRunner:
                 if p and os.path.exists(p) and p not in seen_binds:
                     full_argv.extend(["--ro-bind", p, p])
                     seen_binds.add(p)
-            full_argv.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
+            for target, link_path in _alternatives_symlinks():
+                full_argv.extend(["--symlink", target, link_path])
+            if self._bwrap_mount_proc:
+                full_argv.extend(["--proc", "/proc"])
+            full_argv.extend(["--dev", "/dev", "--tmpfs", "/tmp"])
             bind_flag = "--bind" if writable_workdir else "--ro-bind"
             full_argv.extend([bind_flag, str(workdir), jail_wd, "--chdir", jail_wd, "--"])
             full_argv.extend(payload_argv)

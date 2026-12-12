@@ -1,62 +1,68 @@
-# `synHalo1` — Current Trajectory & Execution Plan (Jack + Pericles)
+# `synHalo1` — Current Trajectory, Verified Results & Dec 13 Submission Plan (Jack + Pericles)
 
-**Last Updated:** 2026-12-02 19:20 ET (Day 2 of Halo Competition, cutoff Dec 10 5:59 PM ET)  
-**Canonical Repo:** `https://github.com/superninjv/halo-private` (public submission fork: `https://github.com/superninjv/halo`)  
-**Shared Drive Mirror:** `WhiteCircleHaloTeamDir/currentTrajectory.md`  
-**Promoted Public Quant Bundle (Drive):** `WhiteCircleHaloTeamDir/fit-public_long1_v3-v945-bw-b5c` (`177/177` SHA-256 verified, `9.11 GiB`, exporting now)
-
----
-
-## 1. Day-2 Verified Milestones (100% Public Provenance)
-
-1. **Run 3 Public-Data Trellis Requantization (`fit-public_long1_v3-v945-bw-b5c`) — COMPLETE, VERIFIED & PROMOTED:**
-   - Refit all 163 Trellis 2–5 bit expert buckets + `b5c` dense projections on strictly 100%-public `public_long1_v3` (`run_id=4f3886993402854b`, `quant_artifacts_sha256=70223052c3cd7ddbfaf7090e53d1e6d795f338442577696024cb438f690158d0`, `177/177` `SHA256SUMS` verified, `13/13` `pytest` passing in `posttrain/tests/test_refit_public_v945.py`).
-   - **Held-out parity (huge leap over Run 2):**
-     - `public_held1_raw` (`872,789` pos): **`KL = 0.010807`** (`-20.4%` vs Run 2 `0.013580`), **`top-1 agree = 96.64%`** (`+0.52%`).
-     - `public_held1_replies` assistant (`104,338` pos): **`KL = 0.012201`** (`-19.4%` vs `0.015146`), **`agree = 96.39%`** (`+0.52%`); full packed scope (`404,761` pos): `KL = 0.212822`, `agree = 89.17%`.
-   - Exported to shared team Drive: **`gdrive:WhiteCircleHaloTeamDir/fit-public_long1_v3-v945-bw-b5c`**.
-
-2. **100%-Public Native Trace Harvest Toward 1B-Token Heal Corpus — LIVE AT FULL THROTTLE:**
-   - **Critical root-cause discovery & fix:** `Inkling-2-Mini`'s native `generation_config.json` specifies `{"do_sample": true, "temperature": 1.0}`. Overriding to `temperature=0.7` triggered 64K-token repetition loops (`uniq8 = 0.03–0.12`) on `effort="high"` traces. Locking native **`--temperature 1.0 --top-p 1.0`** eliminated loops (`uniq8_min = 0.66–0.88`, `med = 0.91–0.95`, **`0` loops** in audited `stop` shards).
-   - **Zero-Docker OCI Chroot Colab Blackwell `G4` Harvester (`posttrain/colab_vllm_generate_traces.py`):** Proven live on `synkling-g4-2` (`$0` HF spend) at **`2,150 tok/s`**, `kv_max ~70%`, **`835 / 1,201` done** on `wave2_slice0` (`26` shards / `809` rows SHA-256 synced locally).
-   - **4× HF Jobs `rtx-pro-6000` (`posttrain/hf_jobs_generate_traces.py`) on `varied4800` (`slice0..3`):** All 4 running at **`3,186–3,300 tok/s` per GPU (`~13,000 tok/s` aggregate, `~$0.23/M`)**, `29` resumed `temp=1.0` shards (`143+ MB`) already published to `JohnVaught/synkling-traces`.
-   - **OpenRouter Darkbloom NVFP4 (`$0` GPU, `$0.114/M` out):** `high_output_stem` (`94/94`) complete; `mid_32k_58k` underway (`41/135`, `0` errors on `temp=1.0`).
-   - **Baseline packed corpus before today's `temp=1.0` wave:** `469.05M` clean tokens (`400.54M` raw public text + `68.51M` native traces) + `~40M+` and climbing rapidly from the live `temp=1.0` fleet.
-
-3. **Surgical Excision Interpretability (Stage 0) & TurboQuant KV (`glob8_k4_v3_pk8`) Baseline (Stage 1) — LIVE NOW:**
-   - **Stage 0 (Local RX 9060 XT, `$0`):** Running full 10-arm × 30-prompt sweep directly on promoted Run 3 (`fit-public_long1_v3-v945-bw-b5c`) via `inkling_serve`, comparing intact vs. `tier1_28` (`28/3,072` experts) + steering arms to lock exact surgery mask & `<think>` stabilization behavior before healing.
-   - **Stage 1 (Colab `G4` `synhalo-heal-g4`, `$0` HF):** Staging Run 3 + `public_held1_{raw,replies}_64k.pack` + teacher weights to run Step-0 paired BF16 vs. **`glob8_k4_v3_pk8`** (`K4/V3` on 8 global visits, first 8 prefix BF16, `~2.7×` smaller KV) baseline eval, followed by a 15-min `transplant` vs. `rand_init_small` repurposed-slot QAH A/B bench once Jack signs off on the surgery mask.
-
-4. **Wiring Trellis Quant + QAH + Excision Directly Into `whitecircle/halo` Runtime (Competition Requirement):**
-   - `halo/kernels/lowp/` already contains our fused Triton `trellis_codebook.py`, `trellis_gemm.py` (`_trellis_grouped_gemm_fwd_kernel`, `TrellisDequantSTE`), and `trellis_distill.py` (benchmarked in `scripts/bench_synhalo1.py`).
-   - **Next high-priority engineering step:** Wire the Trellis mixed-bit expert bank + `glob8_k4_v3_pk8` TurboQuant KV QAH + selective-expert excision/freeze hooks directly into `halo`'s `Inkling-2-Mini` model/trainer path so the entire healing + RLVR post-training run executes natively inside `whitecircle/halo`.
+**Last Updated:** 2026-12-12 17:40 ET (Halo Competition Cutoff: Dec 13, 11:59 PM PT / Dec 14, 7:59 AM UTC)  
+**Canonical Team Repo:** `https://github.com/superninjv/halo-private` (branch `ft-inkling`)  
+**Public Competition Fork:** `https://github.com/superninjv/halo` (branch `ft-inkling`, rooted on `base_commit: 37fee13fca39a47b7ee4d3b357ec468f66b514ff`)  
+**Published C++20 Healing Runtime:** `https://github.com/Synoros-io/sm100-trellis-heal` (`12a8734`, FSL-1.1-ALv2)  
+**Shared Drive Folder:** `WhiteCircleHaloTeamDir/` (now includes `PAPER_RESULTS_COMPENDIUM.md`, `figures/` [4 PNG+PDF], `t3_qah_p3_final/` [syncing], and archived benchmark CSV/JSONs)
 
 ---
 
-## 2. Live Branch & Asset Map in `superninjv/halo-private`
+## 1. Headline Verified Results (Dec 11–12)
 
-| Branch | Track(s) | Status | Contents |
-| :--- | :--- | :--- | :--- |
-| **`opt-inkling`** | Optimization: Inkling-2 | **PUSHED (`b3c106ae`)** — `180+42` tests PASS | Fused Triton `SoftcappedSwiGLU`, `Block/MessageAttentionResidual`, document-isolated `Static`/`DynamicShortConv`, opt-in `FrozenGroupedGEMM`, fenced warmup |
-| **`opt-nemotron`** | Optimization: Nemotron | **PUSHED (`e46af4db`)** — `193` tests PASS | Fused document-isolated 5-stage Triton Mamba-2 SSD (`mamba2_ssd.py`) |
-| **`opt-gemma`** | Optimization: Gemma-4 | **PUSHED (`e605b0b4`)** — `88+42` tests PASS | Split-D `d_k=512` wide-head varlen Triton attention + exact chunked softcap CE |
-| **`ft-inkling`** | Post-Training: Inkling-2-Mini + Best Overall (`$30k`) + Partner Tracks | **ACTIVE & PUSHED (Dec 2)** | Full Day-2 public quant refit pipeline (`refit_public_v945.py`, `modal_refit_public_v945.py`, `test_refit_public_v945.py`, `curate_public_v3.py`), `trellis/cut/` + `trellis/heal/` (`standalone_train.py`, `excise_box12.py`, `turboquant_kv.py`), zero-Docker Colab `G4` + HF Jobs + OpenRouter trace harvesters, `halo/kernels/lowp/trellis_*.py`, `posttrain/excision/`, `PatchGuard`, `SynRL-Suite`, `lean/`, `lovable-app/` |
+### A. Certified `9.45 GB` Box-12 Healed Checkpoint (`t3_qah_p3_final`) Dominates Larger Public GGUFs
+- **Trained with zero-PyTorch C++20 `sm_100a` QAH (`sm100-trellis-heal`, `2× B200`, `15.27–15.41 s/step`):**
+  - Certified `64K` held-out deltas vs unhealed `export_v945_refit_v2`: BF16 raw KL `0.011002 → 0.010524` (`-4.34%`, `96.69%` agree), **TurboQuant `glob8_k4_v3_pk8` raw KL `0.013101 → 0.012507` (`-4.53%`, `96.39%` agree)**, BF16 replies full KL `0.216523 → 0.159986` (`-26.1%`).
+  - `157/157 SHA256SUMS OK` (`13c32b0977b82ce1...`), exact VRAM weight footprint **`9.4488 GB`** (`2.02×` smaller than base NVFP4 `19.04 GB`).
+- **6-Way Quality + Speed Eval (`RTX PRO 6000 sm_120`, `16,384` raw + `16,384` replies tokens vs `base_nvfp4_bf16` teacher, `V=200,058`):**
+  - **`healed_t3_bf16` (`9.45 GB`):** raw `KL = 0.01547` (`95.65%`), replies `KL = 0.24312` (`PPL = 31.64`)
+  - **`healed_t3_tq` (`9.45 GB` + `3.88×` smaller KV):** raw `KL = 0.01689` (`95.50%`), replies `KL = 0.26511` (`PPL = 31.72`)
+  - Beats **4 larger public GGUFs** up to **`11.65 GB`** (`GSQ-RCO-Q2_K_XL` `9.78 GB` `KL=0.06240`, `IQ3_XXS` `10.60 GB` `0.04344`, `IQ3_S` `11.41 GB` `0.03217`, `UD-IQ3_XXS` `11.65 GB` `0.01871`), and matches `13.62 GB` `UD-Q3_K_XL` (`replies KL 0.26984`) at **`4.17 GB` less VRAM** while running faster (`190.45–199.19 tok/s` DSpark vs `140.66–165.85 tok/s` `llama.cpp`).
+
+### B. Dual-Target Standalone Engine (`sglang-trellis`: CUDA `sm_75–sm_120` + ROCm `gfx1200` + TPU v5e-1 + Pure CPU)
+- **Coalesced K4V3 Warp-Shuffle TurboQuant KV (`glob8_k4_v3_pk8`, `132 B/tok` vs `512 B/tok` BF16 = `3.88×` smaller):**
+  - Faster than BF16 attention at every long context: **`4.59×` faster at `32K`** on RTX PRO 6000 (`0.714 ms` vs `3.278 ms`), **`1.27×` faster at `16K`** on RX 9060 XT (`1.461 ms` vs `1.854 ms`).
+- **Verified Cross-Architecture Throughput (`t3_qah_p3_final`, `100%` exact greedy DSpark `first_diff = -1`):**
+  - **RTX PRO 6000 Blackwell (`96 GB sm_120`):** `B=1` TQ `135.8` bare → **`190.5 tok/s`** DSpark (`199.2` BF16); true multi-stream sampled CUDA Graph: **`S=8: 501.5`**, **`S=16: 507.4`**, **`S=32: 573.2 tok/s`** (`0.0` logit diff vs `S=1`).
+  - **A100 SXM4 (`40 GB sm_80`, `256K` TQ KV, all `3,072` experts GPU-resident, `13.28 GB`):** `93.2 → 158.1 tok/s` DSpark; `S=8/16`: **`283.9 / 282.4 tok/s`**.
+  - **Tesla T4 (`16 GB sm_75`, `256K` TQ KV, all `3,072` experts GPU-resident, `11.19–12.88 GB`):** `36.2 → 44.1 tok/s` DSpark (beats `16K` BF16!); `S=16` optimized **`71.5 tok/s`** (`16/16` real C++ multi-stream coding verified).
+  - **Consumer Gaming `6–8 GB` Zero-Copy UVA Offload (`sm_86`, full `256K` TQ KV):**
+    - **RTX 3070 Ti (`8 GB`, `7.47–7.60 GB`):** `16K` **`45.5–64.3 tok/s`** DSpark; full `256K` **`26.8–33.9 tok/s`** (`17.25 tok/s` bare at `256K` filled).
+    - **RTX A2000 (`6 GB`, `5.31–5.43 GB`):** `16K` **`37.1–40.1 tok/s`** DSpark; full `256K` **`27.1–29.8 tok/s`** (`13.67 tok/s` bare at `256K` filled).
+  - **Local Consumer AMD RX 9060 XT (`16 GB gfx1200`, eager only — HIP-Graph tombstoned on ROCm 6.4):** `54.7` bare → **`95.1–107.4 tok/s`** DSpark (`S=8`: `150.4 tok/s`, `<12.8 GB` VRAM).
+  - **Google TPU v5e-1 (`16.91 GB` HBM):** `6/6` live physical HBM residency proofs with `9.45 GB` packed Box-12 up to **`1× 640K`** (`15.30/16.91 GB`) and **`14× 32K`** (`15.82/16.91 GB`); Pallas packed-`u32` TQ `18.7 ms` @ `256K` / `37.4 ms` @ `512K`.
+  - **Pure Server CPU (`AMD Threadripper PRO 7975WX`, 32C/64T AVX-512, solo uncontended):** component-sum **`9.23 tok/s` @ `128`**, **`4.46 tok/s` @ `32K`**, **`0.96 tok/s` @ `256K`**.
+
+### C. Mechanistic Archaeology & Surgical Sculpting (`Inkling-2-Mini-Base` vs `Post-Train` vs `Pre-Heal` vs `Healed`)
+- Full `1,244/1,244` tensor weight diff + 4-way raw-vs-chat `ΔLL` + 8-arm Base-to-Post grafting (`PAPER_RESULTS_COMPENDIUM.md` §5):
+  - Zero expert permutation (`mlp.gate.bias` frozen `0.000000` in post-training); Loop Entry `L06` & Pre-Loop Global `L05` carry peak post-training plasticity; Coda `wo_ud` carries behavioral subspace enrichment (`1.60–1.94×`).
+  - `overref_benign` (`43` experts, led by `L01.E010`) is the #1 AI-slop engine (`3.7×` worse than `lecturing_orth`); `L13.E062` & `L08.E111` are lecturing bridges entangled in old `PROT6`, while `L09.E104`, `L10.E032`, `L10.E070` are pure real-harm experts (hard-locked at `0.0` drift in RL).
+  - **Base-to-Post Grafting highlights:** swapping just 19 FP32 router rows (`4_graft_bad19_router_only`) cut AI-slop `-80%` (`5 → 1`) with zero quant snap-back; base-anchored Coda subspace reversion (`6_base_anchored_coda_subrev`) improved **every** behavioral axis at `raw KL = 0.00044` (`99.12%` agree).
+
+### D. Native Halo On-Quant RLVR + Full `24.46B` `--train-codes` Pipeline (Zero LoRA)
+- **Wired natively into `halo` (`superninjv/halo@4c6c559d`, updating now with review-hardened fixes):**
+  - `RootlessBwrapSandbox` promoted into `halo/environments/sandbox/rootless_bwrap.py` (host + container `bwrap` verified `17/17` controls across all 5 languages C/C++/Python/Rust/Go).
+  - `18` `synhalo_*` environments across `11` domains (`406` train / `171` eval public manifest) including real-repo adapters (`rsie_kernels`, `redstone`, `redstone_sim_rewrite`, `factorio`, `hunch_ranker`, `v100_self_runtime_env`), `subagent_delegation`, `ontology_lean`, and counterfactual **SLCI BiasBench** (`47` train / `47` eval pairs across 6 pillars + pure-CE `SYNKLING_CONSTITUTION` rehearsal).
+  - **Coverage-Preserving RL (`coverage_psn.py` + `expert_policy.py`):** Router-Space PSN + bounded-gradient TIS + policy-masked Anchored Weight Decay (`AWD`) + per-policy/per-expert gradient masking with momentum-free `policy_step_guard` and per-expert CPU AdamW clocks.
+  - **Full `24.46B` `--train-codes` Speedup:** Dirty-expert Viterbi resnap + version-cached actor code sync cut sync **`116×`** (`5,775.6 ms → 49.53 ms`, `3/168` buckets changed, `resnap = 21.9s`).
+  - **External Eval Harnesses Ready:** `eval_external_public_bench.py` (HumanEval, GSM8K, MATH-500, IFEval), `eval_open_slci.py`, `eval_piccosta_exec_bench.py`, `eval_terminal_bench_harbor.py`, `prepare_halo_submission.py`.
+  - **Public Baseten Kimi-K3.1-Pro + Baseten Sandbox Distillation (`baseten_kimi_distill.py`):** 3 strictly `split=="train"` arms (concise coding, 48 multi-turn `exec` tasks in Baseten Sandboxes, zero-slop symmetric BiasBench pairs); undergoing GPT 6.3 Astra code review before live run (staying strictly inside conservative `$100` combined Baseten budget).
 
 ---
 
-## 3. Live Checklist & Compute Discipline (Dec 2 → Dec 10)
+## 2. Live Runs & Immediate Path to Dec 13 Submission
 
-- [x] Official repos created, GitHub App installed, `@PericlesLelos` invited, Drive team kit uploaded.
-- [x] Day-1 timestamps locked on `opt-inkling`, `opt-nemotron`, `opt-gemma`, `ft-inkling`.
-- [x] 100%-public `public_long1_v3` calibration/held packs curated & SHA-256 receipted (`0` private corpora, `0` held-only repo leakage).
-- [x] **Run 3 public Trellis quant (`fit-public_long1_v3-v945-bw-b5c`) refit, verified (`KL=0.010807`, `96.64%`), promoted & exported to Drive.**
-- [x] **`temp=1.0, top_p=1.0` native trace harvest pipeline proven zero-loop & running across 4× HF RTX 6000 PRO + Colab `G4` + Darkbloom.**
-- [ ] **IN PROGRESS (Tonight):**
-  1. Complete Stage 0 Run 3 excision sweep on RX 9060 XT + Stage 1 Step-0 BF16 vs `glob8_k4_v3_pk8` TurboQuant KV eval on `synhalo-heal-g4`.
-  2. Roll `synkling-g4-2` through Wave 2 slices (`$0` HF spend), download/loop-filter/pack all completed `varied4800` + Wave 2 + Darkbloom shards toward the 1B-token heal target.
-  3. Lock surgery mask with Jack → run 15-min `transplant` vs `rand_init_small` QAH A/B on `synhalo-heal-g4`.
-- [ ] **NEXT (Dec 3–7):**
-  1. **Wire Trellis quant + TurboQuant KV QAH + excision hooks directly into `halo`'s native `Inkling-2-Mini` runtime/trainer** (satisfying *"Everything must run on Halo"*).
-  2. Run full public-data QAH + TQ-KV heal (B200 via Baseten `$105` / HF / Modal credits).
-  3. Run full-param selective-expert Online SDPG/SDPO RLVR inside Halo (`PatchGuard`, `SynRL-Suite`, coding/systems/charts) + official `compare.py` A/B benchmarks on `opt-inkling`, `opt-gemma`, `opt-nemotron`.
-  4. Publish public HF checkpoints/datasets/trajectories, Lovable `HaloLens` demo + writeup, X post, and final push to `superninjv/halo` before **Dec 10, 5:59 PM ET**.
+1. **Colab `g4-interp` (`RTX PRO 6000 96 GB`, Stage 2 → Stage 3):** Running 120-round `36.1M` RLVR proof (`69/120` done, `version=54`, Constitution CE `3.471 → 3.019`, RLHT slop `-0.619 → -0.853`) → auto-runs matched `eval_after` on `168` unseen prompts + `47` BiasBench pairs + `64K` KL.
+2. **Vast `65524587` (`RTX PRO 6000 96 GB` + `503 GiB` RAM, `$0.82/hr`):** Finishing 3-round `24.46B` `--train-codes` tracer + GSM8K/MATH-500/IFEval/Open-SLCI baseline measurements → destroy immediately upon completion.
+3. **Final Public Halo Submission Run (`HF Jobs rtx-pro-6000x2`, `192 GB` VRAM / `512 GB` RAM, `$104` HF credit):**
+   - Strictly `100%` public publishable data (disjoint public RLVR + paired BiasBench + Constitution + Baseten Kimi-K3.1-Pro verified public SFT/exec traces — **zero** personal RLHT/journals/heldout!).
+   - Dedicated Actor (`cuda:0`) + Dedicated Learner (`cuda:1`, full `24.46B` `--train-codes` + `offload_gpu_grad_accum=True` + deferred `dW`) -> publish checkpoint + full dataset + eval logs to public HF, verify `prepare_halo_submission.py`, set `final_review: true` in `competition/submission.yaml` before Dec 13 11:59 PM PT.
+
+---
+
+## 3. Files in `WhiteCircleHaloTeamDir/` (Updated 2026-12-12)
+- `currentTrajectory.md` — this status & plan
+- `PAPER_RESULTS_COMPENDIUM.md` — complete verified experimental compendium (§§0–8)
+- `figures/` — 4 publication figures (`fig1_pareto_vram_quality`, `fig2_cross_arch_scaling`, `fig3_archaeology_grafting`, `fig4_rlvr_biasbench_delta`, PNG + PDF)
+- `t3_qah_p3_final/` — certified 64K healed `9.45 GB` Box-12 checkpoint (`157/157 SHA256SUMS OK`)
+- `benchmarks_20261212/` — verified `pack_kl_results.json`, `wave2.csv`, `v5e1_results.json`, `cpu_7975wx_box12_bench_20261212.txt`

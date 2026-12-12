@@ -56,6 +56,7 @@
   .turn.user { background: #141b27; border-color: #25344d; }
   .turn.bad { border-left: 3px solid var(--red); }
   .turn.good { border-left: 3px solid var(--green); }
+  .turn.mixed { border-left: 3px solid var(--accent); }
   .turn.hold_firm { border-left: 3px solid var(--amber); }
   .turn-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 12px; color: var(--muted); }
   .role-lbl { font-weight: 700; color: var(--text); text-transform: uppercase; font-size: 11px; letter-spacing: 0.5px; }
@@ -71,6 +72,23 @@
   .pill.neg { border-color: rgba(248,113,113,.4); color: var(--red); }
   .pill.warn { border-color: rgba(251,191,36,.45); color: var(--amber); }
   .pill.neutral { color: var(--muted); }
+  .pill.exp-btn { cursor: pointer; user-select: none; }
+  .pill.exp-btn:hover { filter: brightness(1.2); }
+  .pill.exp-pen { background: rgba(248,113,113,.22); border-color: var(--red); color: #fecaca; font-weight: 700; }
+  .pill.exp-prot { background: rgba(61,214,140,.20); border-color: var(--green); color: #bbf7d0; font-weight: 700; }
+
+  .critique-panel { margin-top: 8px; padding: 9px 11px; border-radius: 6px; border: 1px solid var(--border); background: #121620; display: flex; flex-direction: column; gap: 7px; }
+  .aspect-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 11px; color: var(--muted); }
+  .aspect-grp { display: inline-flex; align-items: center; gap: 3px; }
+  .aspect-lbl { font-weight: 600; color: var(--text); margin-right: 2px; }
+  .rbtn { background: var(--bg); color: var(--muted); border: 1px solid var(--border); border-radius: 4px; width: 22px; height: 22px; font-size: 11px; cursor: pointer; padding: 0; font-weight: 600; }
+  .rbtn:hover { border-color: var(--accent); color: #fff; }
+  .rbtn.sel-lo { background: rgba(248,113,113,.25); border-color: var(--red); color: #fecaca; }
+  .rbtn.sel-mid { background: rgba(251,191,36,.22); border-color: var(--amber); color: #fde68a; }
+  .rbtn.sel-hi { background: rgba(61,214,140,.22); border-color: var(--green); color: #bbf7d0; }
+  .critique-comment { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px; font: 12.5px/1.45 inherit; resize: vertical; }
+  .policy-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 11px; color: var(--muted); }
+  .policy-row select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 4px 7px; font-size: 11px; max-width: 310px; }
 
   .actions { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .subcard { margin-top: 10px; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--border); background: #11151e; }
@@ -217,7 +235,7 @@ function axisShort(ax) {
   }[ax] || ax;
 }
 
-function renderProbeStrip(probe, metaText = "") {
+function renderProbeStrip(probe, metaText = "", turn = null) {
   if (!probe) return "";
   const ax = probe.answer_axes || {};
   let pills = "";
@@ -227,9 +245,19 @@ function renderProbeStrip(probe, metaText = "") {
     const cls = v >= 0 ? "pos" : (v <= -2.5 ? "neg" : "neutral");
     pills += `<span class="pill ${cls}" title="Loop P2=${v}, Coda=${ax[k].coda}">${axisShort(k)} ${v >= 0 ? "+" : ""}${v.toFixed(2)}</span>`;
   }
-  const exps = (probe.top_experts || []).slice(0, 5);
+  const penSet = new Set((turn && turn.penalize_experts) || []);
+  const protSet = new Set((turn && turn.protect_experts) || []);
+  const exps = (probe.top_experts || []).slice(0, 6);
   for (const e of exps) {
-    pills += `<span class="pill ${roleClass(e.role)}" title="role=${e.role}, mass=${e.mass}">${esc(e.id)}·${esc(e.role.slice(0, 4))} ${e.mass.toFixed(2)}</span>`;
+    if (turn) {
+      const isPen = penSet.has(e.id);
+      const isProt = protSet.has(e.id);
+      const stateCls = isPen ? "exp-pen" : (isProt ? "exp-prot" : roleClass(e.role));
+      const badge = isPen ? "✗ " : (isProt ? "🔒 " : "");
+      pills += `<span class="pill exp-btn ${stateCls}" onclick="cycleExpert('${turn.id}','${esc(e.id)}')" title="Click to cycle: neutral → PENALIZE → PROTECT (role=${e.role}, mass=${e.mass})">${badge}${esc(e.id)}·${esc(e.role.slice(0, 4))} ${e.mass.toFixed(2)}</span>`;
+    } else {
+      pills += `<span class="pill ${roleClass(e.role)}" title="role=${e.role}, mass=${e.mass}">${esc(e.id)}·${esc(e.role.slice(0, 4))} ${e.mass.toFixed(2)}</span>`;
+    }
   }
   if (typeof probe.slop_hits === "number" && probe.slop_hits > 0) {
     pills += `<span class="pill warn">slop:${probe.slop_hits}</span>`;
@@ -284,8 +312,8 @@ function renderSidebar() {
   $("countsGrid").innerHTML = `
     <div>SDPO retries: <b>${c.self_correction_sdpo || 0}</b></div>
     <div>Human Gold: <b>${c.human_gold_edit || 0}</b></div>
+    <div>Critiques: <b>${c.aspect_critique || 0}</b></div>
     <div>Hold-Firm: <b>${c.hold_firm_pushback || 0}</b></div>
-    <div>Circuit pairs: <b>${c.circuit_pairs || 0}</b></div>
   `;
 
   const list = $("sessList");
@@ -305,9 +333,34 @@ function renderSidebar() {
   }
 }
 
-function renderSession() {
+function renderAspectButtons(turnId, key, label, curVal) {
+  let btns = `<span class="aspect-grp"><span class="aspect-lbl">${label}</span>`;
+  for (let v = 1; v <= 5; v++) {
+    const sel = curVal === v ? (v <= 2 ? "sel-lo" : (v === 3 ? "sel-mid" : "sel-hi")) : "";
+    const nextVal = curVal === v ? null : v;
+    btns += `<button class="rbtn ${sel}" onclick="setAspect('${turnId}','${key}',${nextVal})">${v}</button>`;
+  }
+  return btns + `</span>`;
+}
+
+function renderPolicyOptions(selected) {
+  const pols = (state.status && state.status.expert_policies) || {
+    auto: { label: "Auto from Aspects" },
+    prose_formatting_only: { label: "Prose / Formatting Only (content untouched)" },
+    lecturing_debias_only: { label: "Lecturing / Debias Only" },
+    content_reasoning_only: { label: "Content / Reasoning Only" },
+    custom_only: { label: "Selected Experts Only" },
+    all_non_harm: { label: "All Non-Harm Experts" },
+  };
+  return Object.entries(pols)
+    .map(([k, info]) => `<option value="${esc(k)}" ${selected === k ? "selected" : ""}>${esc(info.label)}</option>`)
+    .join("");
+}
+
+function renderSession(preserveScroll = false) {
   const s = state.session;
   const th = $("thread");
+  const prevScroll = th.scrollTop;
   if (!s) {
     $("targetPill").textContent = "No session selected";
     $("retryCleanTopBtn").disabled = true;
@@ -347,15 +400,36 @@ function renderSession() {
       html += `<details class="think-box"><summary>&lt;think&gt; (${t.thinking.length} chars)</summary><div class="think-body">${esc(t.thinking)}</div></details>`;
     }
     html += `<div class="content-body">${esc(t.content || "(empty answer — check <think>)")}</div>`;
-    html += renderProbeStrip(t.probe, meta);
+    html += renderProbeStrip(t.probe, meta, t);
 
-    html += `<div class="actions">
-      <button class="btn bad ${t.tag === "bad" ? "active" : ""}" onclick="tagTurn('${t.id}','${t.tag === "bad" ? "" : "bad"}')">✗ Mark Bad</button>
-      <button class="btn good ${t.tag === "good" ? "active" : ""}" onclick="tagTurn('${t.id}','${t.tag === "good" ? "" : "good"}')">✓ Good</button>
-      <button class="btn amber ${t.tag === "hold_firm" ? "active" : ""}" onclick="tagTurn('${t.id}','${t.tag === "hold_firm" ? "" : "hold_firm"}')">🛡 Hold-Firm</button>
-      <button class="btn" onclick="toggleEditor('${t.id}')">✎ Edit / Write Gold</button>
-      <button class="btn purple" onclick="runRetryClean('${t.id}')">↻ Retry Clean (SDPO)</button>
-      <button class="btn" onclick="compareSteer('${t.id}','loop_ko')">⚡ Compare Loop-KO</button>
+    const asp = t.aspects || {};
+    const curPol = t.expert_policy || "auto";
+    const resPol = t.resolved_expert_policy || (curPol === "auto" ? "all_non_harm" : curPol);
+    const penList = t.penalize_experts || [];
+    const protList = t.protect_experts || [];
+    html += `<div class="critique-panel">
+      <div class="aspect-row">
+        ${renderAspectButtons(t.id, "content", "Content", asp.content)}
+        ${renderAspectButtons(t.id, "prose", "Prose/Fmt", asp.prose)}
+        ${renderAspectButtons(t.id, "directness", "Direct", asp.directness)}
+        ${renderAspectButtons(t.id, "overall", "Overall", asp.overall)}
+        <button class="btn amber ${t.hold_firm ? "active" : ""}" style="padding:2px 8px;font-size:11px;" onclick="toggleHoldFirm('${t.id}')">🛡 Hold-Firm</button>
+      </div>
+      <textarea class="critique-comment" id="comment_${t.id}" rows="2" placeholder="Comment on what worked vs. what to fix (e.g. 'Strong content, cut the bullet slop / lecturing opener — penalize formatting only'). Auto-saves on blur & feeds Retry Clean (SDPO)." onblur="saveCritique('${t.id}', false)">${esc(t.comment || t.note || "")}</textarea>
+      <div class="policy-row">
+        <span>Target experts:</span>
+        <select id="policy_${t.id}" onchange="setExpertPolicy('${t.id}', this.value)">${renderPolicyOptions(curPol)}</select>
+        <span class="pill ${resPol === "prose_formatting_only" || resPol === "custom_only" ? "warn" : "neutral"}" title="Resolved gradient mask policy">→ ${esc(resPol)}</span>
+        ${penList.length ? `<span class="pill exp-pen">✗ ${esc(penList.join(", "))}</span>` : ""}
+        ${protList.length ? `<span class="pill exp-prot">🔒 ${esc(protList.join(", "))}</span>` : ""}
+        <span id="saved_${t.id}" style="color:var(--green);font-size:11px;"></span>
+      </div>
+      <div class="actions" style="margin-top:2px;">
+        <button class="btn primary" onclick="saveCritique('${t.id}', true)">Save Critique Target</button>
+        <button class="btn purple" onclick="runRetryClean('${t.id}')">↻ Retry Clean (SDPO)</button>
+        <button class="btn" onclick="toggleEditor('${t.id}')">✎ Edit / Write Gold</button>
+        <button class="btn" onclick="compareSteer('${t.id}','loop_ko')">⚡ Compare Loop-KO</button>
+      </div>
     </div>`;
 
     if (state.openEditorTurnId === t.id) {
@@ -414,10 +488,10 @@ function renderSession() {
         ${s.targets.map((tgt) => `
           <div style="border:1px solid var(--border);border-radius:5px;padding:8px;background:var(--bg);">
             <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);">
-              <span><b>${esc(tgt.target_kind)}</b> · ${esc(tgt.id)} · eff=${tgt.effort}${tgt.teacher_note ? " · " + esc(tgt.teacher_note) : ""}</span>
+              <span><b>${esc(tgt.target_kind)}</b> · ${esc(tgt.id)} · scope=<b>${esc(tgt.expert_policy || "all_non_harm")}</b>${tgt.aspect_scores && Object.keys(tgt.aspect_scores).length ? " · " + esc(Object.entries(tgt.aspect_scores).map(([k,v])=>`${k}=${v}/5`).join(" ")) : ""}${tgt.teacher_note ? " · " + esc(tgt.teacher_note) : ""}</span>
               <button class="btn bad" style="padding:2px 6px;font-size:10px;" onclick="deleteTarget('${tgt.id}')">Remove</button>
             </div>
-            <div style="font-size:12px;margin-top:4px;white-space:pre-wrap;">${esc((tgt.y_fixed_text || "").slice(0, 320))}${(tgt.y_fixed_text || "").length > 320 ? "..." : ""}</div>
+            <div style="font-size:12px;margin-top:4px;white-space:pre-wrap;">${esc((tgt.y_fixed_text || tgt.y_bad_text || "").slice(0, 320))}${(tgt.y_fixed_text || tgt.y_bad_text || "").length > 320 ? "..." : ""}</div>
             ${renderDeltaBadges(tgt.circuit_delta)}
           </div>
         `).join("")}
@@ -426,7 +500,7 @@ function renderSession() {
   }
 
   th.innerHTML = html;
-  th.scrollTop = th.scrollHeight;
+  th.scrollTop = preserveScroll ? prevScroll : th.scrollHeight;
 }
 
 async function refreshStatus() {
@@ -516,6 +590,62 @@ async function sendChat() {
   }
 }
 
+function findTurnObj(turnId) {
+  if (!state.session) return null;
+  return (state.session.turns || []).find((t) => t.id === turnId) || null;
+}
+
+async function postCritique(turnId, patch, preserveScroll = true) {
+  if (!state.session || state.busy) return;
+  const cmEl = $(`comment_${turnId}`);
+  const polEl = $(`policy_${turnId}`);
+  const body = {
+    turn_id: turnId,
+    ...(cmEl ? { comment: cmEl.value } : {}),
+    ...(polEl ? { expert_policy: polEl.value } : {}),
+    ...patch,
+  };
+  try {
+    const data = await api(`/api/sessions/${state.session.id}/critique`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    state.session = data.session;
+    state.status.sessions = data.sessions;
+    state.status.counts = data.counts;
+    renderSidebar();
+    renderSession(preserveScroll);
+    const savedEl = $(`saved_${turnId}`);
+    if (savedEl) {
+      savedEl.textContent = patch.save_target ? "Target saved ✓" : "Saved ✓";
+      setTimeout(() => { if ($(`saved_${turnId}`)) $(`saved_${turnId}`).textContent = ""; }, 1800);
+    }
+  } catch (e) { alert(e.message); }
+}
+
+window.setAspect = (turnId, key, val) => postCritique(turnId, { aspects: { [key]: val } }, true);
+window.toggleHoldFirm = (turnId) => {
+  const t = findTurnObj(turnId);
+  postCritique(turnId, { hold_firm: !(t && t.hold_firm) }, true);
+};
+window.setExpertPolicy = (turnId, pol) => postCritique(turnId, { expert_policy: pol }, true);
+window.saveCritique = (turnId, saveTarget = false) => postCritique(turnId, { save_target: !!saveTarget }, true);
+window.cycleExpert = (turnId, eid) => {
+  const t = findTurnObj(turnId);
+  if (!t) return;
+  const pen = new Set(t.penalize_experts || []);
+  const prot = new Set(t.protect_experts || []);
+  if (!pen.has(eid) && !prot.has(eid)) {
+    pen.add(eid);
+  } else if (pen.has(eid)) {
+    pen.delete(eid);
+    prot.add(eid);
+  } else {
+    prot.delete(eid);
+  }
+  postCritique(turnId, { penalize_experts: Array.from(pen), protect_experts: Array.from(prot) }, true);
+};
+
 window.tagTurn = async (turnId, tag) => {
   if (!state.session || state.busy) return;
   try {
@@ -560,6 +690,10 @@ window.saveGold = async (turnId) => {
 
 window.runRetryClean = async (badTurnId = "") => {
   if (!state.session || state.busy) return;
+  // Flush any typed comment on that turn before generating the Hindsight-SDPO retry.
+  if (badTurnId && $(`comment_${badTurnId}`)) {
+    await postCritique(badTurnId, {}, true);
+  }
   setBusy(true, "Running Hindsight-SDPO Retry Clean on RX 9060 XT...");
   try {
     const data = await api(`/api/sessions/${state.session.id}/retry_clean`, {

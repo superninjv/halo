@@ -3486,18 +3486,24 @@ class TrellisBucket(nn.Module):
             accepted_rows = int(accept.sum().item())
 
             if accepted_rows > 0:
-                st, pls = cut_trellis.pack_code(windows, choice, self.bits)
-                accept_2d = accept.view(e_b, n_r).to(self.start_state.device)
-                self.start_state.copy_(torch.where(accept_2d, st.view(e_b, n_r).to(self.start_state.device), self.start_state))
-                for p_idx, pl in enumerate(pls):
-                    pl_buf = getattr(self, f"plane_{p_idx}")
-                    pl_buf.copy_(torch.where(accept_2d[:, :, None], pl.view(e_b, n_r, -1).to(pl_buf.device), pl_buf))
-                if self.flat_z is not None:
-                    self.flat_z.copy_(accepted_z.view(e_b, n_r, n_c))
-                if proximal_pull > 0.0:
-                    acc_3d = accept.view(e_b, n_r, 1)
-                    pulled = self.u_lat * (1.0 - proximal_pull) + accepted_u_q.view(e_b, n_r, n_c).to(self.u_lat.dtype) * proximal_pull
-                    self.u_lat.copy_(torch.where(acc_3d, pulled, self.u_lat))
+                mutated = False
+                try:
+                    st, pls = cut_trellis.pack_code(windows, choice, self.bits)
+                    accept_2d = accept.view(e_b, n_r).to(self.start_state.device)
+                    mutated = True
+                    self.start_state.copy_(torch.where(accept_2d, st.view(e_b, n_r).to(self.start_state.device), self.start_state))
+                    for p_idx, pl in enumerate(pls):
+                        pl_buf = getattr(self, f"plane_{p_idx}")
+                        pl_buf.copy_(torch.where(accept_2d[:, :, None], pl.view(e_b, n_r, -1).to(pl_buf.device), pl_buf))
+                    if self.flat_z is not None:
+                        self.flat_z.copy_(accepted_z.view(e_b, n_r, n_c))
+                    if proximal_pull > 0.0:
+                        acc_3d = accept.view(e_b, n_r, 1)
+                        pulled = self.u_lat * (1.0 - proximal_pull) + accepted_u_q.view(e_b, n_r, n_c).to(self.u_lat.dtype) * proximal_pull
+                        self.u_lat.copy_(torch.where(acc_3d, pulled, self.u_lat))
+                finally:
+                    if mutated:
+                        self._code_version = int(getattr(self, "_code_version", 0)) + 1
 
             return {
                 "bits": self.bits,
@@ -3519,71 +3525,77 @@ class TrellisBucket(nn.Module):
         rms_before_sq = 0.0
         rms_after_sq = 0.0
 
-        for e_i in e_list:
-            u_target = self.u_lat[e_i, r_sl].detach().float()
-            if not torch.isfinite(u_target).all():
-                raise ValueError(f"viterbi_resnap found non-finite u_lat values in expert slot {e_i} (bits={self.bits})")
-            old_z_e = z_old_all[e_i, r_sl]
-            old_u_q = flat_tbl[old_z_e.to(torch.int32)]
-            n_rows = u_target.shape[0]
-            rms_before_sq += float((u_target - old_u_q).square().sum().item())
+        any_mutated = False
+        try:
+            for e_i in e_list:
+                u_target = self.u_lat[e_i, r_sl].detach().float()
+                if not torch.isfinite(u_target).all():
+                    raise ValueError(f"viterbi_resnap found non-finite u_lat values in expert slot {e_i} (bits={self.bits})")
+                old_z_e = z_old_all[e_i, r_sl]
+                old_u_q = flat_tbl[old_z_e.to(torch.int32)]
+                n_rows = u_target.shape[0]
+                rms_before_sq += float((u_target - old_u_q).square().sum().item())
 
-            if fisher_weights is not None:
-                fw_full = fisher_weights[e_i, r_sl].detach().float()
-                if not torch.isfinite(fw_full).all() or (fw_full < 0).any():
-                    raise ValueError(
-                        f"viterbi_resnap found invalid fisher_weights in expert slot {e_i} (bits={self.bits})"
-                    )
-                fw_full = (fw_full / fw_full.mean(dim=-1, keepdim=True).clamp_min(1e-12)).clamp(0.1, 10.0)
-            else:
-                fw_full = None
+                if fisher_weights is not None:
+                    fw_full = fisher_weights[e_i, r_sl].detach().float()
+                    if not torch.isfinite(fw_full).all() or (fw_full < 0).any():
+                        raise ValueError(
+                            f"viterbi_resnap found invalid fisher_weights in expert slot {e_i} (bits={self.bits})"
+                        )
+                    fw_full = (fw_full / fw_full.mean(dim=-1, keepdim=True).clamp_min(1e-12)).clamp(0.1, 10.0)
+                else:
+                    fw_full = None
 
-            win_parts, ch_parts = [], []
-            for r0 in range(0, n_rows, rows_chunk):
-                r1 = min(n_rows, r0 + rows_chunk)
-                fw_c = None if fw_full is None else fw_full[r0:r1]
-                w_c, c_c = viterbi_search_weighted(trellis, u_target[r0:r1], fw_c)
-                win_parts.append(w_c)
-                ch_parts.append(c_c)
-            windows = torch.cat(win_parts, dim=0)
-            choice = torch.cat(ch_parts, dim=0)
+                win_parts, ch_parts = [], []
+                for r0 in range(0, n_rows, rows_chunk):
+                    r1 = min(n_rows, r0 + rows_chunk)
+                    fw_c = None if fw_full is None else fw_full[r0:r1]
+                    w_c, c_c = viterbi_search_weighted(trellis, u_target[r0:r1], fw_c)
+                    win_parts.append(w_c)
+                    ch_parts.append(c_c)
+                windows = torch.cat(win_parts, dim=0)
+                choice = torch.cat(ch_parts, dim=0)
 
-            new_z_e = ((windows << (self.bits - 1)) | choice).to(torch.int16)
-            new_u_q = flat_tbl[new_z_e.to(torch.int32)]
+                new_z_e = ((windows << (self.bits - 1)) | choice).to(torch.int16)
+                new_u_q = flat_tbl[new_z_e.to(torch.int32)]
 
-            if fw_full is not None:
-                row_err_old = (fw_full * (u_target - old_u_q).square()).sum(dim=-1)
-                row_err_new = (fw_full * (u_target - new_u_q).square()).sum(dim=-1)
-            else:
-                row_err_old = (u_target - old_u_q).square().sum(dim=-1)
-                row_err_new = (u_target - new_u_q).square().sum(dim=-1)
+                if fw_full is not None:
+                    row_err_old = (fw_full * (u_target - old_u_q).square()).sum(dim=-1)
+                    row_err_new = (fw_full * (u_target - new_u_q).square()).sum(dim=-1)
+                else:
+                    row_err_old = (u_target - old_u_q).square().sum(dim=-1)
+                    row_err_new = (u_target - new_u_q).square().sum(dim=-1)
 
-            accept = row_err_new < row_err_old
-            accepted_u_q = torch.where(accept[:, None], new_u_q, old_u_q)
-            accepted_z = torch.where(accept[:, None], new_z_e, old_z_e)
+                accept = row_err_new < row_err_old
+                accepted_u_q = torch.where(accept[:, None], new_u_q, old_u_q)
+                accepted_z = torch.where(accept[:, None], new_z_e, old_z_e)
 
-            rms_after_sq += float((u_target - accepted_u_q).square().sum().item())
-            changed_total += int((accepted_z != old_z_e).sum().item())
-            checked_total += int(accepted_z.numel())
-            accepted_rows += int(accept.sum().item())
-            total_rows += n_rows
+                rms_after_sq += float((u_target - accepted_u_q).square().sum().item())
+                changed_total += int((accepted_z != old_z_e).sum().item())
+                checked_total += int(accepted_z.numel())
+                accepted_rows += int(accept.sum().item())
+                total_rows += n_rows
 
-            if accept.any():
-                st, pls = cut_trellis.pack_code(windows, choice, self.bits)
-                st_cur = self.start_state[e_i, r_sl]
-                accept_dev = accept.to(st_cur.device)
-                self.start_state[e_i, r_sl] = torch.where(accept_dev, st.to(st_cur.device), st_cur)
-                for p_idx, pl in enumerate(pls):
-                    pl_buf = getattr(self, f"plane_{p_idx}")
-                    pl_cur = pl_buf[e_i, r_sl]
-                    pl_buf[e_i, r_sl] = torch.where(accept_dev[:, None], pl.to(pl_cur.device), pl_cur)
-                if self.flat_z is not None:
-                    self.flat_z[e_i, r_sl] = accepted_z
+                if accept.any():
+                    st, pls = cut_trellis.pack_code(windows, choice, self.bits)
+                    st_cur = self.start_state[e_i, r_sl]
+                    accept_dev = accept.to(st_cur.device)
+                    any_mutated = True
+                    self.start_state[e_i, r_sl] = torch.where(accept_dev, st.to(st_cur.device), st_cur)
+                    for p_idx, pl in enumerate(pls):
+                        pl_buf = getattr(self, f"plane_{p_idx}")
+                        pl_cur = pl_buf[e_i, r_sl]
+                        pl_buf[e_i, r_sl] = torch.where(accept_dev[:, None], pl.to(pl_cur.device), pl_cur)
+                    if self.flat_z is not None:
+                        self.flat_z[e_i, r_sl] = accepted_z
 
-            if proximal_pull > 0.0 and accept.any():
-                u_cur = self.u_lat[e_i, r_sl]
-                pulled = u_cur * (1.0 - proximal_pull) + accepted_u_q.to(u_cur.dtype) * proximal_pull
-                self.u_lat[e_i, r_sl] = torch.where(accept[:, None], pulled, u_cur)
+                if proximal_pull > 0.0 and accept.any():
+                    u_cur = self.u_lat[e_i, r_sl]
+                    pulled = u_cur * (1.0 - proximal_pull) + accepted_u_q.to(u_cur.dtype) * proximal_pull
+                    self.u_lat[e_i, r_sl] = torch.where(accept[:, None], pulled, u_cur)
+        finally:
+            if any_mutated:
+                self._code_version = int(getattr(self, "_code_version", 0)) + 1
 
         return {
             "bits": self.bits,

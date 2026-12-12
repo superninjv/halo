@@ -254,6 +254,7 @@ class RLHTStore:
             "human_gold_edit": 0,
             "hold_firm_pushback": 0,
             "good_exemplar": 0,
+            "aspect_critique": 0,
             "circuit_pairs": 0,
         }
         for p in self.sessions_dir.glob("*.json"):
@@ -297,6 +298,11 @@ class RLHTStore:
                     "y_bad_think": tgt.get("y_bad_think", ""),
                     "y_bad_text": tgt.get("y_bad_text", ""),
                     "teacher_note": tgt.get("teacher_note", ""),
+                    "human_comment": tgt.get("human_comment", tgt.get("teacher_note", "")),
+                    "aspect_scores": tgt.get("aspect_scores") or {},
+                    "expert_policy": tgt.get("expert_policy", "all_non_harm"),
+                    "penalize_experts": list(tgt.get("penalize_experts") or []),
+                    "protect_experts": list(tgt.get("protect_experts") or []),
                     "steer_preset": tgt.get("steer_preset", "baseline"),
                     "circuit_delta": tgt.get("circuit_delta") or {},
                     "created_at": tgt.get("created_at", ""),
