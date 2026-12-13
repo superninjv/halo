@@ -38,7 +38,7 @@ from halo.trainers.grpo.objective.advantages import group_relative_advantages
 EOS = 200006
 EFFORT = 0.6
 MAX_NEW = 2048
-MAX_BUDGET = 3072
+MAX_BUDGET = 8192
 PACK = 4096
 CHUNK = 512
 CLIP_LOW, CLIP_HIGH = 0.20, 0.28
@@ -64,9 +64,13 @@ def _tasks():
     return importlib.import_module("rlvr.halo_public_tasks")
 
 
-def write_manifests(directory, seed, *, include_biasbench=False):
+def write_manifests(directory, seed, *, include_biasbench=False, include_llm_research_eng=False):
     tasks = _tasks()
-    dataset = tasks.build_manifests(seed, include_biasbench=include_biasbench)
+    dataset = tasks.build_manifests(
+        seed,
+        include_biasbench=include_biasbench,
+        include_llm_research_eng=include_llm_research_eng,
+    )
     tasks.validate_split(dataset["train"], dataset["eval"])
     directory.mkdir(parents=True, exist_ok=False)
     info = {"seed": seed, "skipped": dataset["skipped"]}
@@ -476,9 +480,43 @@ def _check_export(stage, folder, dense_name):
                 raise ValueError(f"router changed in export: {name}")
 
 
-def _optimizer_step(stage, opt, host, lrs, step_idx, *, allowed_by_layer=None, ep_mod=None):
-    # Snapshot LUTs and include the offloaded expert gradient in the same norm as standalone_train.
+def _zero_all_grads(stage, opt, host):
+    opt.zero_grad(set_to_none=True)
+    if host is not None:
+        host.zero_grad()
+        if getattr(host, "_flushed_step_sq", None) is not None:
+            host._flushed_step_sq = None
+    iter_parts = getattr(stage, "iter_trellis_parts", None)
+    if callable(iter_parts):
+        for part in iter_parts():
+            if getattr(part, "_deferred_dw_enabled", False):
+                part._has_deferred_dw = False
+                part._deferred_bucket_flags = None
+
+
+def _optimizer_step(
+    stage,
+    opt,
+    host,
+    lrs,
+    step_idx,
+    *,
+    allowed_by_layer=None,
+    expert_rates_by_layer=None,
+    freeze_shared=False,
+    ep_mod=None,
+):
+    # Flush any deferred once-per-step Trellis STE backward (dropped experts in `_deferred_dw`
+    # were already zeroed by `apply_expert_grad_mask`), then include offloaded grad norm.
     try:
+        if hasattr(stage, "flush_deferred_trellis_grads"):
+            stage.flush_deferred_trellis_grads(offload_opt=host, inv_scale=1.0)
+        if freeze_shared:
+            # Deferred STE backward may populate shared `table_bank` gradients from allowed experts;
+            # keep shared parameters strictly frozen (`grad=None`) when the policy requires it.
+            for name, p in stage.named_parameters():
+                if p.grad is not None and not (".buckets." in name or ".gate_weight" in name or ".gate_bias" in name):
+                    p.grad = None
         sq = host.flush_gpu_grads_and_compute_sq_norm() if host is not None else 0.0
         grads = [p.grad for p in stage.parameters() if p.grad is not None]
         norm = math.sqrt(sq + sum(float(g.detach().double().square().sum()) for g in grads))
@@ -493,8 +531,13 @@ def _optimizer_step(stage, opt, host, lrs, step_idx, *, allowed_by_layer=None, e
         factor = min(1.0, (step_idx + 1) / WARMUP)
         for group, lr in zip(opt.param_groups, lrs, strict=True):
             group["lr"] = lr * factor
-        if allowed_by_layer is not None and ep_mod is not None:
-            with ep_mod.policy_step_guard(stage, opt, allowed_by_layer):
+        if (allowed_by_layer is not None or expert_rates_by_layer) and ep_mod is not None:
+            with ep_mod.policy_step_guard(
+                stage,
+                opt,
+                allowed_by_layer,
+                expert_rates_by_layer=expert_rates_by_layer,
+            ):
                 opt.step()
         else:
             opt.step()
@@ -533,9 +576,27 @@ def _train(args, engine, weights, tok, rows, log):
     bridge = None
     if args.rlht_targets is not None:
         bridge = importlib.import_module("posttrain.rlht.sdpo_trainer_bridge")
-        extra = bridge.load_rlht_dataset(args.rlht_targets, tok, max_seq_len=PACK)
-        if not extra or len(extra) != sum(1 for line in args.rlht_targets.read_text().splitlines() if line.strip()):
+        extra = bridge.load_rlht_dataset(
+            args.rlht_targets,
+            tok,
+            max_seq_len=args.rlht_max_tokens,
+            include_thinking_in_target=args.rlht_include_thinking,
+        )
+        n_rlht_lines = sum(1 for line in args.rlht_targets.read_text().splitlines() if line.strip())
+        if not extra:
             raise ValueError("missing or unusable RLHT targets")
+        if len(extra) < n_rlht_lines:
+            _emit(
+                log,
+                {
+                    "phase": "rlht_targets_filtered",
+                    "loaded": len(extra),
+                    "total_lines": n_rlht_lines,
+                    "dropped_overlong": n_rlht_lines - len(extra),
+                    "max_seq_len": args.rlht_max_tokens,
+                },
+            )
+        random.Random(args.seed + 7927).shuffle(extra)
     constitution_ex = None
     if args.constitution_every > 0:
         if bridge is None:
@@ -577,7 +638,7 @@ def _train(args, engine, weights, tok, rows, log):
             router_mask=args.router_mask if args.train_router else (),
             train_codes=args.train_codes,
             offload_u_lat=args.train_codes,
-            offload_gpu_grad_accum=False,
+            offload_gpu_grad_accum=bool(args.train_codes and args.offload_gpu_grad_accum),
             train_scales=True,
             train_tables=True,
             train_controllers=True,
@@ -590,6 +651,18 @@ def _train(args, engine, weights, tok, rows, log):
                 k_bits=4.0, v_bits=3.0, all_visits=False, prefix_keep=8, k_qjl_m=0, sign_seed=20261201
             ),
         )
+        if args.train_codes and args.defer_trellis_bwd:
+            stage.enable_deferred_trellis_bwd(True)
+        graft_info = None
+        if args.base_router_graft_dir is not None:
+            bpi = importlib.import_module("rlht.base_prior_init")
+            graft_info = bpi.apply_base_router_graft(
+                stage,
+                args.base_router_graft_dir,
+                alpha=args.base_router_graft_alpha,
+                locked_experts=args.router_mask,
+            )
+            _emit(log, {"phase": "base_router_graft", **graft_info})
         sync(stage, weights, verify_complete=True)
         opt = torch.optim.AdamW(
             stage.build_param_groups(
@@ -800,9 +873,7 @@ def _train(args, engine, weights, tok, rows, log):
             ]
             start = time.perf_counter()
             with _cuda_device_ctx(stage.device):
-                opt.zero_grad(set_to_none=True)
-                if host is not None:
-                    host.zero_grad()
+                _zero_all_grads(stage, opt, host)
                 tis_cap = args.psn_tis_cap if (psn_sched is not None and args.psn_tis_cap > 0.0) else None
                 stats = backward_group(
                     stage,
@@ -861,16 +932,33 @@ def _train(args, engine, weights, tok, rows, log):
                         if args.expert_policy_routing
                         else "all_non_harm"
                     )
-                    dom_allowed, dom_freeze_shared = ep_mod.resolve_allowed_experts(
-                        dom_policy, atlas_roles=atlas_roles, protect_experts=args.router_mask
+                    dom_allowed, dom_rates, dom_freeze_shared = ep_mod.resolve_expert_rates(
+                        dom_policy,
+                        atlas_roles=atlas_roles,
+                        protect_experts=args.router_mask,
+                        generalist_rate=args.generalist_rate,
+                        bridge_rate=args.bridge_rate,
+                        non_target_rate=args.non_target_rate,
                     )
                     m_stats = ep_mod.apply_expert_grad_mask(
-                        stage, dom_allowed, freeze_shared=dom_freeze_shared, host_optimizer=host
+                        stage,
+                        dom_allowed,
+                        freeze_shared=dom_freeze_shared,
+                        host_optimizer=host,
+                        expert_rates_by_layer=dom_rates,
                     )
                     stats["expert_policy"] = dom_policy
                     stats["masked_router_rows"] = m_stats["masked_router_rows"]
                     dom_norm = _optimizer_step(
-                        stage, opt, host, lrs, opt_steps, allowed_by_layer=dom_allowed, ep_mod=ep_mod
+                        stage,
+                        opt,
+                        host,
+                        lrs,
+                        opt_steps,
+                        allowed_by_layer=dom_allowed,
+                        expert_rates_by_layer=dom_rates,
+                        freeze_shared=dom_freeze_shared,
+                        ep_mod=ep_mod,
                     )
                     if dom_norm:
                         opt_steps += 1
@@ -888,9 +976,7 @@ def _train(args, engine, weights, tok, rows, log):
                 if constitution_ex is not None and ((i + 1) % args.constitution_every == 0):
                     # Isolated pure-CE Constitution rehearsal ("the prayer"): zero unmodified-base KL,
                     # masked against locked pure real-harm experts in its own clean step.
-                    opt.zero_grad(set_to_none=True)
-                    if host is not None:
-                        host.zero_grad()
+                    _zero_all_grads(stage, opt, host)
                     c_allowed, c_freeze = ep_mod.resolve_allowed_experts(
                         "all_non_harm", atlas_roles=atlas_roles, protect_experts=args.router_mask
                     )
@@ -910,7 +996,14 @@ def _train(args, engine, weights, tok, rows, log):
                         freeze_shared=c_freeze,
                     )
                     c_norm = _optimizer_step(
-                        stage, opt, host, lrs, opt_steps, allowed_by_layer=c_allowed, ep_mod=ep_mod
+                        stage,
+                        opt,
+                        host,
+                        lrs,
+                        opt_steps,
+                        allowed_by_layer=c_allowed,
+                        freeze_shared=c_freeze,
+                        ep_mod=ep_mod,
                     )
                     if c_norm:
                         opt_steps += 1
@@ -919,15 +1012,16 @@ def _train(args, engine, weights, tok, rows, log):
                 if extra and ((i + 1) % args.rlht_every == 0):
                     # Run RLHT target in its own clean zero_grad -> mask -> guarded step so surgical
                     # expert policies (e.g. prose_formatting_only) never bleed into RLVR gradients.
-                    opt.zero_grad(set_to_none=True)
-                    if host is not None:
-                        host.zero_grad()
+                    _zero_all_grads(stage, opt, host)
                     ex_rlht = extra[((i + 1) // args.rlht_every - 1) % len(extra)]
-                    r_allowed, r_freeze = ep_mod.resolve_allowed_experts(
+                    r_allowed, r_rates, r_freeze = ep_mod.resolve_expert_rates(
                         ex_rlht.expert_policy,
                         atlas_roles=atlas_roles,
                         penalize_experts=ex_rlht.penalize_experts,
                         protect_experts=tuple(ex_rlht.protect_experts) + tuple(args.router_mask),
+                        generalist_rate=args.generalist_rate,
+                        bridge_rate=args.bridge_rate,
+                        non_target_rate=args.non_target_rate,
                     )
                     aux = bridge.backward_rlht_example(
                         stage,
@@ -940,10 +1034,19 @@ def _train(args, engine, weights, tok, rows, log):
                         host_optimizer=host,
                         protect_experts=args.router_mask,
                         allowed_by_layer=r_allowed,
+                        expert_rates_by_layer=r_rates,
                         freeze_shared=r_freeze,
                     )
                     rlht_norm = _optimizer_step(
-                        stage, opt, host, lrs, opt_steps, allowed_by_layer=r_allowed, ep_mod=ep_mod
+                        stage,
+                        opt,
+                        host,
+                        lrs,
+                        opt_steps,
+                        allowed_by_layer=r_allowed,
+                        expert_rates_by_layer=r_rates,
+                        freeze_shared=r_freeze,
+                        ep_mod=ep_mod,
                     )
                     if rlht_norm:
                         opt_steps += 1
@@ -952,13 +1055,16 @@ def _train(args, engine, weights, tok, rows, log):
                 if exec_sft_examples and exec_sft_mod is not None and ((i + 1) % args.exec_sft_every == 0):
                     # Multi-turn Piccosta `exec` / `context` Pure-CE SFT step in its own clean zero_grad ->
                     # policy-masked backward -> guarded step (works with full-param --train-codes 24.46B).
-                    opt.zero_grad(set_to_none=True)
-                    if host is not None:
-                        host.zero_grad()
+                    _zero_all_grads(stage, opt, host)
                     ex_sft = exec_sft_examples[((i + 1) // args.exec_sft_every - 1) % len(exec_sft_examples)]
                     sft_policy = args.exec_sft_policy if (args.exec_sft_policy and args.exec_sft_policy != "none") else "all_non_harm"
-                    s_allowed, s_freeze = ep_mod.resolve_allowed_experts(
-                        sft_policy, atlas_roles=atlas_roles, protect_experts=args.router_mask
+                    s_allowed, s_rates, s_freeze = ep_mod.resolve_expert_rates(
+                        sft_policy,
+                        atlas_roles=atlas_roles,
+                        protect_experts=args.router_mask,
+                        generalist_rate=args.generalist_rate,
+                        bridge_rate=args.bridge_rate,
+                        non_target_rate=args.non_target_rate,
                     )
                     sft_aux = exec_sft_mod.backward_multiturn_exec_ce(
                         stage,
@@ -971,9 +1077,20 @@ def _train(args, engine, weights, tok, rows, log):
                         atlas_roles=atlas_roles,
                         host_optimizer=host,
                         protect_experts=args.router_mask,
+                        allowed_by_layer=s_allowed,
+                        expert_rates_by_layer=s_rates,
+                        freeze_shared=s_freeze,
                     )
                     sft_norm = _optimizer_step(
-                        stage, opt, host, lrs, opt_steps, allowed_by_layer=s_allowed, ep_mod=ep_mod
+                        stage,
+                        opt,
+                        host,
+                        lrs,
+                        opt_steps,
+                        allowed_by_layer=s_allowed,
+                        expert_rates_by_layer=s_rates,
+                        freeze_shared=s_freeze,
+                        ep_mod=ep_mod,
                     )
                     if sft_norm:
                         opt_steps += 1
@@ -1077,13 +1194,23 @@ def parse_args(argv=None):
     parser.add_argument("--train-codes", action="store_true")
     parser.add_argument("--lr-codes", type=float, default=2.5e-3)
     parser.add_argument("--resnap-every", type=int, default=1, help="Resnap dirty Trellis buckets every N updated rounds (default 1 = once per round, never per substep)")
+    parser.add_argument("--offload-gpu-grad-accum", action="store_true", help="Accumulate 24.46B Trellis grads on dedicated learner GPU (45.6 GiB BF16) and flush via pinned async D2H once per step")
+    parser.add_argument("--defer-trellis-bwd", action="store_true", help="Run Trellis STE backward once per step on GPU `_deferred_dw` (requires --train-codes and --offload-gpu-grad-accum)")
     parser.add_argument("--include-biasbench", action="store_true", help="Include disjoint SLCI BiasBench rows when generating manifests")
+    parser.add_argument("--include-llm-research-eng", action="store_true", help="Include disjoint LLM Research & Systems Engineering rows (24 train / 8 eval) when generating manifests")
     parser.add_argument("--paired-biasbench", action="store_true", help="Roll out both sides of BiasBench counterfactual pairs and score GxG symmetry")
     parser.add_argument("--atlas-path", type=Path, help="Path to master_expert_map_3072.json for per-policy / per-env expert gradient masking")
     parser.add_argument("--expert-policy-routing", action="store_true", help="Route gradients per environment domain using DOMAIN_EXPERT_POLICY + master atlas")
+    parser.add_argument("--generalist-rate", type=float, default=1.0, help="Effective post-AdamW LR multiplier in [0,1] for generalist experts (e.g. 0.2)")
+    parser.add_argument("--bridge-rate", type=float, default=1.0, help="Effective post-AdamW LR multiplier in [0,1] for entangled harm/lecturing bridges (e.g. 0.25)")
+    parser.add_argument("--non-target-rate", type=float, default=0.0, help="Soft post-AdamW LR multiplier in [0,1] for non-target non-harm experts (0=hard freeze; ignored on freeze_shared surgical policies)")
+    parser.add_argument("--base-router-graft-dir", type=Path, default=None, help="Optional pretrained Inkling-2-Mini-Base dir to graft BAD_19 FP32 router rows before RL")
+    parser.add_argument("--base-router-graft-alpha", type=float, default=1.0, help="Blend factor in (0,1] for --base-router-graft-dir")
     parser.add_argument("--constitution-every", type=int, default=0, help="Interleave pure-CE Synkling Constitution rehearsal every N rounds (0=off)")
     parser.add_argument("--constitution-weight", type=float, default=0.25, help="Pure-CE loss scale for Constitution rehearsal")
     parser.add_argument("--rlht-every", type=int, default=1, help="Interleave one RLHT target every N rounds when --rlht-targets is set")
+    parser.add_argument("--rlht-max-tokens", type=int, default=6144, help="Max token length (prefix + target) for RLHT / distilled targets")
+    parser.add_argument("--rlht-include-thinking", action="store_true", help="Supervise verified thinking trace inside RLHT / distilled targets")
     parser.add_argument("--exec-sft-every", type=int, default=0, help="Interleave one multi-turn Piccosta exec Pure-CE trace every N rounds (0=off)")
     parser.add_argument("--exec-sft-weight", type=float, default=0.35, help="Pure-CE loss scale for multi-turn exec SFT step")
     parser.add_argument("--exec-sft-max-tokens", type=int, default=4096, help="Max token length (clean assistant-turn boundary) for multi-turn exec SFT")
@@ -1095,6 +1222,7 @@ def parse_args(argv=None):
     parser.add_argument("--psn-phenotypes", type=int, default=4, help="Number of coherent routing phenotypes per rollout group when PSN is enabled")
     parser.add_argument("--psn-tis-cap", type=float, default=2.0, help="Truncated Importance Sampling ratio cap (0=disabled)")
     parser.add_argument("--awd-weight", type=float, default=0.0, help="Anchored Weight Decay pull toward initial healed checkpoint (0=off)")
+    parser.add_argument("--require-public", action="store_true", help="Fail fast if any auxiliary SFT/RLHT dataset lacks verified public train-only provenance")
     parser.add_argument("--learner-device", default="cuda", help="A separate CUDA device may host the learner")
     args = parser.parse_args(argv)
     if not (
@@ -1106,12 +1234,20 @@ def parse_args(argv=None):
         and args.beta >= 0
         and (args.rounds is None or args.rounds > 0)
         and all(math.isfinite(v) and v > 0 for v in (args.lr_router, args.lr_codes))
+        and all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in (args.generalist_rate, args.bridge_rate, args.non_target_rate))
+        and math.isfinite(args.base_router_graft_alpha)
+        and 0.0 < args.base_router_graft_alpha <= 1.0
         and args.resnap_every >= 1
+        and args.rlht_max_tokens >= 512
         and args.seed >= 0
     ):
         parser.error("invalid sampling or learning settings")
     if args.train_router_bias and not args.train_router:
         parser.error("--train-router-bias also needs --train-router")
+    if args.offload_gpu_grad_accum and not args.train_codes:
+        parser.error("--offload-gpu-grad-accum requires --train-codes")
+    if args.defer_trellis_bwd and not (args.train_codes and args.offload_gpu_grad_accum):
+        parser.error("--defer-trellis-bwd requires --train-codes and --offload-gpu-grad-accum")
     if args.rlht_targets is not None and (args.manifests_only or not args.beta):
         parser.error("RLHT is a separate, opt-in hindsight run; use positive --beta")
     if not args.manifests_only:
@@ -1135,13 +1271,68 @@ def parse_args(argv=None):
                     f"--exec-sft-policy {sft_policy!r} requires --atlas-path "
                     "(or pass --exec-sft-policy all_non_harm)"
                 )
+        if args.require_public:
+            if args.rlht_targets is not None and not _is_verified_public_jsonl(args.rlht_targets):
+                parser.error(f"--require-public rejected non-public or non-train --rlht-targets: {args.rlht_targets}")
+            if args.exec_sft_traces is not None and not _is_verified_public_jsonl(args.exec_sft_traces):
+                parser.error(f"--require-public rejected non-public or non-train --exec-sft-traces: {args.exec_sft_traces}")
     return args
+
+
+_PUBLIC_AUX_PROVENANCES = frozenset(
+    {
+        "live_baseten",
+        "public_baseten_kimi_distill",
+        "public_constitution",
+        "public_rlvr",
+        "public_halo_distill",
+    }
+)
+
+
+def _is_verified_public_jsonl(path: Path) -> bool:
+    """Return True iff every non-empty row in a .jsonl/.jsonl.gz file has verified public train-only provenance."""
+    import gzip
+
+    if not path.is_file():
+        return False
+    opener = gzip.open if path.suffix == ".gz" else open
+    count = 0
+    try:
+        with opener(path, "rt", encoding="utf-8") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                rec = json.loads(raw)
+                if not isinstance(rec, dict):
+                    return False
+                prov = rec.get("provenance")
+                split = rec.get("split")
+                if not isinstance(prov, str) or prov not in _PUBLIC_AUX_PROVENANCES:
+                    return False
+                if split != "train":
+                    return False
+                count += 1
+    except (OSError, ValueError, TypeError):
+        return False
+    return count > 0
 
 
 def main():
     args = parse_args()
     if args.manifests_only:
-        sys.stdout.write(_json(write_manifests(args.out, args.seed, include_biasbench=args.include_biasbench)) + "\n")
+        sys.stdout.write(
+            _json(
+                write_manifests(
+                    args.out,
+                    args.seed,
+                    include_biasbench=args.include_biasbench,
+                    include_llm_research_eng=args.include_llm_research_eng,
+                )
+            )
+            + "\n"
+        )
         return
     rows, skipped = available_rows(load_manifests(args.manifests)["train"])
     if (
@@ -1152,12 +1343,16 @@ def main():
     subprocess.run(["sha256sum", "--check", "--quiet", "SHA256SUMS"], cwd=args.checkpoint, check=True)
     args.out.mkdir(parents=True, exist_ok=False)
     log = args.out / "metrics.jsonl"
+    public_run = (
+        (args.rlht_targets is None or _is_verified_public_jsonl(args.rlht_targets))
+        and (args.exec_sft_traces is None or _is_verified_public_jsonl(args.exec_sft_traces))
+    )
     _emit(
         log,
         {
             "phase": "config",
             "settings": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
-            "public_run": args.rlht_targets is None and args.exec_sft_traces is None,
+            "public_run": public_run,
             "skipped": skipped,
             "code_sha": _sha(Path(__file__)),
             "manifest_sha": _sha(args.manifests / "manifest.json"),

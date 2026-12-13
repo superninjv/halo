@@ -3846,6 +3846,11 @@ class TrellisMoEPart(nn.Module):
                 need_offload = bool(st is not None and st.enabled)
             if not (need_table or need_scale or need_u_lat or need_offload):
                 continue
+            if st is not None and st.active_expert_mask is not None and not any(st.active_expert_mask):
+                ctx = getattr(offload_opt, "_deferred_flush_ctx", None) if offload_opt is not None else None
+                dp_multi = bool(ctx is not None and (ctx.get("dp_gpu_ws", 1) > 1 or ctx.get("dp_cpu_ws", 1) > 1))
+                if not dp_multi:
+                    continue
 
             stage_buf: torch.Tensor | None = None
             off_arg: object | None = None

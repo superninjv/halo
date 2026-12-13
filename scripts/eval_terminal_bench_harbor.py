@@ -49,7 +49,7 @@ DEFAULT_ENV_BACKEND = "docker"
 DEFAULT_BASE_URL_MODE = "flag"  # Harbor 0.28 uses --base-url / --api-key-name (mini-swe-agent rejects --ak api_base).
 DEFAULT_N_CONCURRENT = 1
 DEFAULT_KV_MODE = "tq"
-DEFAULT_MAX_CONTEXT = 32768
+DEFAULT_MAX_CONTEXT = 131072  # 128K default (1.11 GB TQ global KV; pass 262144 on >=24 GB GPUs).
 DEFAULT_REASONING_EFFORT = 0.6
 DEFAULT_HEALTH_TIMEOUT_S = 180.0
 DEFAULT_HEALTH_POLL_S = 0.25

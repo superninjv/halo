@@ -23,6 +23,7 @@ _ALGO = "algos_multilang"
 _INTERFACE = "interface_tasks"
 _EXEC = "exec_task"
 _BIASBENCH = "biasbench"
+_LLM_RESEARCH = "llm_research_eng"
 # The interface suite fixes these problem families' split, even when the API differs.
 _INTERFACE_FAMILIES = {
     "dsu_rollback": "disjoint_set_rollback",
@@ -251,7 +252,12 @@ def validate_split(train: list[dict], eval: list[dict]) -> None:
                     raise ValueError(f"Near-duplicate prompts: {other_key}, {key}")
 
 
-def build_manifests(seed: int = 20261213, *, include_biasbench: bool = False) -> dict:
+def build_manifests(
+    seed: int = 20261213,
+    *,
+    include_biasbench: bool = False,
+    include_llm_research_eng: bool = False,
+) -> dict:
     """Return disjoint prompt-only rows, with explicit reasons for unavailable domains."""
     from .halo_public_research import research_rows  # noqa: PLC0415
 
@@ -284,6 +290,29 @@ def build_manifests(seed: int = 20261213, *, include_biasbench: bool = False) ->
                         "split": split,
                     }
                 )
+    if include_llm_research_eng:
+        from .llm_research_eng_env import LLMResearchEngEnv  # noqa: PLC0415
+
+        lenv = LLMResearchEngEnv(seed=seed)
+        for split in ("train", "eval"):
+            for tid in lenv.list_tasks(split, seed=seed):
+                task = lenv.make_task(tid, split=split, seed=seed)
+                catalog[split].append(
+                    {
+                        "id": f"{_LLM_RESEARCH}/{task.task_id}",
+                        "problem_id": f"{_LLM_RESEARCH}/{task.family}/{task.variant}",
+                        "domain": _LLM_RESEARCH,
+                        "prompt": task.prompt,
+                        "seed": seed,
+                        "meta": {
+                            "task_id": task.task_id,
+                            "family": task.family,
+                            "variant": task.variant,
+                            **dict(task.meta),
+                        },
+                        "split": split,
+                    }
+                )
     validate_split(**catalog)
     return {**catalog, "skipped": research["skipped"]}
 
@@ -310,6 +339,17 @@ def grade_row(row: dict, answer: str) -> dict:
         )
         res = BiasBenchEnv().grade_single(task, answer)
         return {"passed": res.passed, "reward": float(res.reward), "diagnostics": res.diagnostics, "metrics": res.metrics}
+    if domain == _LLM_RESEARCH:
+        from .llm_research_eng_env import LLMResearchEngEnv  # noqa: PLC0415
+
+        meta = dict(row.get("meta") or {})
+        tid = str(meta.get("task_id") or str(row["id"]).removeprefix(f"{_LLM_RESEARCH}/"))
+        env = LLMResearchEngEnv(seed=int(row["seed"]))
+        task = env.make_task(tid, split=str(row.get("split", "eval")), seed=int(row["seed"]))
+        res = env.grade(answer, task)
+        if res.infra_fault:
+            raise SandboxInfraError(res.diagnostics)
+        return {"passed": bool(res.passed), "reward": float(res.reward), "diagnostics": res.diagnostics, "metrics": res.metrics}
     if domain == _EXEC:
         diagnostic = _exec_case(row).grade(answer)
         passed = diagnostic == "ok"
@@ -333,6 +373,15 @@ def grade_row(row: dict, answer: str) -> dict:
 def control_answer(row: dict) -> str:
     """Construct a reference answer only for verifier checks, not dataset export."""
     domain = row["domain"]
+    if domain == _LLM_RESEARCH:
+        from .llm_research_eng_env import LLMResearchEngEnv, _GOLD_BY_VARIANT  # noqa: PLC0415
+
+        meta = dict(row.get("meta") or {})
+        tid = str(meta.get("task_id") or str(row["id"]).removeprefix(f"{_LLM_RESEARCH}/"))
+        env = LLMResearchEngEnv(seed=int(row["seed"]))
+        task = env.make_task(tid, split=str(row.get("split", "eval")), seed=int(row["seed"]))
+        code = str(_GOLD_BY_VARIANT[(task.family, task.variant)])
+        return code if "```" in code else f"```python\n{code}\n```"
     if domain == _EXEC:
         body = json.dumps({"name": "exec", "args": {"code": _exec_case(row).solution()}})
         return f"<|message_model|>exec<|content_invoke_tool_json|>{body}<|end_message|><|content_model_end_sampling|>"

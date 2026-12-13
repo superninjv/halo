@@ -213,10 +213,6 @@ class RootlessBwrapSandbox(SandboxExecutor):
         max_capture_bytes: int = MAX_CAPTURE_BYTES,
         base_tmp_dir: str | None = None,
     ) -> None:
-        self.bwrap_path = shutil.which("bwrap")
-        self.systemd_run_path = shutil.which("systemd-run")
-        if not self.bwrap_path:
-            raise SandboxInfraError("bwrap not found in PATH; refusing unisolated execution")
         self.mem_limit_mb = int(mem_limit_mb)
         self.tasks_max = int(tasks_max)
         self.fsize_bytes = int(fsize_bytes)
@@ -224,6 +220,23 @@ class RootlessBwrapSandbox(SandboxExecutor):
         if min(self.mem_limit_mb, self.tasks_max, self.fsize_bytes, self.max_capture_bytes) < 1:
             raise ValueError("sandbox limits must be positive")
         self.base_tmp_dir = base_tmp_dir
+        self._baseten_bridge = None
+        if os.environ.get("HALO_SANDBOX_BACKEND", "").strip().lower() == "baseten":
+            from halo.environments.sandbox.baseten_remote import get_process_baseten_bridge
+
+            self.bwrap_path = None
+            self.systemd_run_path = None
+            self.isolated = False
+            self.use_systemd = False
+            self.mount_proc = False
+            self.jail_python = "python3"
+            self.ro_mounts = []
+            self._baseten_bridge = get_process_baseten_bridge()
+            return
+        self.bwrap_path = shutil.which("bwrap")
+        self.systemd_run_path = shutil.which("systemd-run")
+        if not self.bwrap_path:
+            raise SandboxInfraError("bwrap not found in PATH; refusing unisolated execution")
         self.jail_python, self.ro_mounts = _resolve_venv_mounts()
         # Prefer full systemd --user cgroup v2 + /proc isolation; fall back only to verified
         # container-namespace bwrap + RLIMIT_AS/FSIZE/CPU when no user systemd bus exists (e.g. Colab/Docker).
@@ -384,6 +397,18 @@ class RootlessBwrapSandbox(SandboxExecutor):
         timeout: float,
         fsize_bytes: int,
     ) -> SandboxResult:
+        if self._baseten_bridge is not None:
+            return self._baseten_bridge.exec_in_workdir(
+                workdir,
+                inner_argv,
+                stdin_bytes,
+                timeout,
+                fsize_bytes,
+                mem_limit_mb=self.mem_limit_mb,
+                max_capture_bytes=self.max_capture_bytes,
+                writable=getattr(self, "writable", True),
+                jail_python=self.jail_python,
+            )
         os.makedirs(os.path.join(workdir, ".home"), exist_ok=True)
         os.makedirs(os.path.join(workdir, ".tmp"), exist_ok=True)
         cmd = self._build_argv(workdir, inner_argv)

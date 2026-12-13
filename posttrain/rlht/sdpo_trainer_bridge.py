@@ -148,6 +148,7 @@ def backward_rlht_example(
     host_optimizer: Any = None,
     protect_experts: Iterable[str | tuple[int, int]] = (),
     allowed_by_layer: dict[int, set[int]] | None = None,
+    expert_rates_by_layer: dict[int, dict[int, float]] | None = None,
     freeze_shared: bool | None = None,
 ) -> dict[str, float]:
     """Accumulate chunked gradients for one RLHT example into `stage` parameters.
@@ -196,7 +197,11 @@ def backward_rlht_example(
                 protect_experts=tuple(ex.protect_experts) + tuple(protect_experts),
             )
         mask_stats = apply_expert_grad_mask(
-            stage, allowed, freeze_shared=fs, host_optimizer=host_optimizer
+            stage,
+            allowed,
+            freeze_shared=fs,
+            host_optimizer=host_optimizer,
+            expert_rates_by_layer=expert_rates_by_layer,
         )
         return {
             "ce_loss": 0.0,
@@ -307,7 +312,11 @@ def backward_rlht_example(
             protect_experts=tuple(ex.protect_experts) + tuple(protect_experts),
         )
     mask_stats = apply_expert_grad_mask(
-        stage, allowed, freeze_shared=fs, host_optimizer=host_optimizer
+        stage,
+        allowed,
+        freeze_shared=fs,
+        host_optimizer=host_optimizer,
+        expert_rates_by_layer=expert_rates_by_layer,
     )
 
     return {

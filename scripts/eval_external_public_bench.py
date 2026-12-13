@@ -58,10 +58,41 @@ def _extract_python_code(text: str) -> str:
     return text
 
 
+def _unwrap_latex_text(s: str) -> str:
+    """Iteratively unwrap LaTeX text/font macros like `\\text{minutes}` -> ` minutes`."""
+    prev = None
+    while prev != s:
+        prev = s
+        s = re.sub(r"\\(?:text|mathrm|mathbf|textbf|mbox|operatorname)\{([^{}]*)\}", r" \1 ", s)
+    return s
+
+
+def _strip_latex_formatting(s: str) -> str:
+    s = s.strip()
+    # Convert LaTeX numeric thousands separator `70{,}000` -> `70,000` before stripping macros.
+    s = re.sub(r"(?<=\d)\{,\}(?=\d{3}\b)", ",", s)
+    # Strip escaped currency/percent/spacing macros BEFORE bare `$` / `%` so `\$16` doesn't leave `\16`.
+    for tok in ("\\left", "\\right", "\\qquad", "\\quad", "\\$", "\\%", "\\,", "\\;", "\\:", "\\!", "\\ "):
+        s = s.replace(tok, " ")
+    s = _unwrap_latex_text(s)
+    s = s.replace("$", "").replace("%", "")
+    return s.strip().rstrip(".")
+
+
 def _normalize_num(s: str) -> str:
-    s = s.strip().replace(",", "").replace("$", "").replace("%", "")
-    s = re.sub(r"^\s*\\(?:text|mathrm|mathbf)\{([^}]*)\}\s*$", r"\1", s)
-    s = s.strip().rstrip(".")
+    s = _strip_latex_formatting(s)
+    # Allow a single leading number followed solely by alphabetic/unit labels (e.g. "160 minutes", "10 mph"),
+    # while rejecting compound arithmetic ("160 + 40") or comma-separated tuples ("1, 2").
+    m_unit = re.fullmatch(
+        r"\s*([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:[a-zA-Z°/]+(?:\s+[a-zA-Z°/]+){0,3})?\s*",
+        s,
+    )
+    if m_unit:
+        s = m_unit.group(1)
+    if "," in s:
+        if not re.fullmatch(r"[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", s):
+            return re.sub(r"\s+", "", s)
+        s = s.replace(",", "")
     try:
         v = float(s)
         if math.isfinite(v):
@@ -113,15 +144,76 @@ def _grade_gsm8k(answer_text: str, gold_raw: str) -> tuple[bool, str]:
 
 def _norm_math_expr(s: str) -> str:
     s = s.strip()
-    s = s.replace("\\left", "").replace("\\right", "").replace("\\!", "")
-    s = s.replace("\\$", "").replace("$", "").replace("\\,", "")
-    s = re.sub(r"\\(?:text|mathrm|mathbf|textbf)\{([^}]*)\}", r"\1", s)
+    s = re.sub(r"(?<=\d)\{,\}(?=\d{3}\b)", ",", s)
+    for tok in ("\\left", "\\right", "\\qquad", "\\quad", "\\$", "\\%", "\\,", "\\;", "\\:", "\\!", "\\ "):
+        s = s.replace(tok, "")
+    s = s.replace("$", "").replace("%", "")
+    prev = None
+    while prev != s:
+        prev = s
+        s = re.sub(r"\\(?:text|mathrm|mathbf|textbf|mbox)\{([^{}]*)\}", r"\1", s)
     s = re.sub(r"\\dfrac\{", r"\\frac{", s)
     s = re.sub(r"\\tfrac\{", r"\\frac{", s)
+    # Canonicalize TeX single-token shorthand `\sqrt2` -> `\sqrt{2}` and `\frac12` -> `\frac{1}{2}`.
+    s = re.sub(r"\\sqrt\s*([0-9a-zA-Z])", r"\\sqrt{\1}", s)
+    s = re.sub(r"\\frac\s*([0-9a-zA-Z])\s*([0-9a-zA-Z])", r"\\frac{\1}{\2}", s)
+    # Strip trailing degree marker `72^\circ` / `72^{\circ}` / `72°` -> `72`.
+    s = re.sub(r"(?:\^\{\\circ\}|\^\\circ|\\circ|°)\s*$", "", s)
     s = s.strip().rstrip(".")
-    # Canonical simple fraction a/b -> \frac{a}{b} comparison via sympy if available or numeric.
     s_compact = re.sub(r"\s+", "", s)
     return s_compact
+
+
+def _eval_math_num(expr: str) -> float | None:
+    e = expr.strip()
+    m = re.fullmatch(r"(-?)\\frac\{([^}]+)\}\{([^}]+)\}", e)
+    if m:
+        try:
+            denom = float(m.group(3))
+            if denom == 0.0:
+                return None
+            sgn = -1.0 if m.group(1) == "-" else 1.0
+            return sgn * float(m.group(2)) / denom
+        except Exception:
+            return None
+    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?/[-+]?\d+(?:\.\d+)?", e):
+        a, b = e.split("/")
+        try:
+            bf = float(b)
+            if bf == 0.0:
+                return None
+            return float(a) / bf
+        except Exception:
+            return None
+    if "," in e:
+        # Only strip valid thousands-grouped commas (never collapse tuples like "1,2").
+        if not re.fullmatch(r"[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", e):
+            return None
+        e = e.replace(",", "")
+    try:
+        v = float(e)
+        return v if math.isfinite(v) else None
+    except Exception:
+        return None
+
+
+def _math_atoms_equal(p: str, g: str) -> bool:
+    if p == g and bool(g):
+        return True
+    gn = _eval_math_num(g)
+    pn = _eval_math_num(p)
+    # If gold is a pure number, allow a trailing alphabetic unit on pred (e.g. "2000calories", "12cm", "1.25miles").
+    if gn is not None and pn is None:
+        m_u = re.fullmatch(
+            r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:/[-+]?\d+(?:\.\d+)?)?)[a-zA-Z°/]+",
+            p,
+        )
+        if m_u:
+            pn = _eval_math_num(m_u.group(1))
+    if pn is not None and gn is not None:
+        if abs(pn - gn) <= 1e-6 * max(1.0, abs(gn)):
+            return True
+    return False
 
 
 def _grade_math500(answer_text: str, gold: str) -> tuple[bool, str]:
@@ -133,44 +225,37 @@ def _grade_math500(answer_text: str, gold: str) -> tuple[bool, str]:
         cand = lines[-1] if lines else ""
     p = _norm_math_expr(cand)
     g = _norm_math_expr(gold)
-    if p == g:
+    if _math_atoms_equal(p, g):
         return True, f"exact:{p!r}"
-    # Try numeric float equivalence for simple expressions (fractions / decimals / integers).
-    def _eval_num(expr: str) -> float | None:
-        e = expr.strip()
-        m = re.fullmatch(r"(-?)\\frac\{([^}]+)\}\{([^}]+)\}", e)
-        if m:
-            try:
-                denom = float(m.group(3))
-                if denom == 0.0:
-                    return None
-                sgn = -1.0 if m.group(1) == "-" else 1.0
-                return sgn * float(m.group(2)) / denom
-            except Exception:
-                return None
-        if re.fullmatch(r"[-+]?\d+(?:\.\d+)?/[-+]?\d+(?:\.\d+)?", e):
-            a, b = e.split("/")
-            try:
-                bf = float(b)
-                if bf == 0.0:
-                    return None
-                return float(a) / bf
-            except Exception:
-                return None
-        if "," in e:
-            # Only strip valid thousands-grouped commas (never collapse tuples like "1,2").
-            if not re.fullmatch(r"[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", e):
-                return None
-            e = e.replace(",", "")
-        try:
-            return float(e)
-        except Exception:
-            return None
-
-    pn, gn = _eval_num(p), _eval_num(g)
-    if pn is not None and gn is not None and math.isfinite(pn) and math.isfinite(gn):
-        if abs(pn - gn) <= 1e-6 * max(1.0, abs(gn)):
-            return True, f"num:{pn}=={gn}"
+    # Single-variable equation RHS convention (`x=5` vs `5`).
+    m_g_eq = re.fullmatch(r"[a-zA-Z]=(.+)", g)
+    m_p_eq = re.fullmatch(r"[a-zA-Z]=(.+)", p)
+    p_rhs = m_p_eq.group(1) if m_p_eq else p
+    g_rhs = m_g_eq.group(1) if m_g_eq else g
+    if (m_g_eq or m_p_eq) and not (m_g_eq and m_p_eq) and _math_atoms_equal(p_rhs, g_rhs):
+        return True, f"eq_rhs:{p_rhs!r}=={g_rhs!r}"
+    # Bare comma-separated root lists (never reorder parenthesized/bracketed tuples or intervals).
+    if (
+        "," in p
+        and "," in g
+        and not p[0] in "([{"
+        and not g[0] in "([{"
+        and _eval_math_num(p) is None
+        and _eval_math_num(g) is None
+    ):
+        p_parts = p.split(",")
+        g_parts = g.split(",")
+        if len(p_parts) == len(g_parts) and len(p_parts) >= 2:
+            unmatched = list(g_parts)
+            matched_all = True
+            for pa in p_parts:
+                hit = next((idx for idx, ga in enumerate(unmatched) if _math_atoms_equal(pa, ga)), None)
+                if hit is None:
+                    matched_all = False
+                    break
+                unmatched.pop(hit)
+            if matched_all:
+                return True, f"root_set:{p!r}=={g!r}"
     return False, f"pred={p!r} gold={g!r}"
 
 
@@ -569,14 +654,17 @@ def main(argv: list[str] | None = None) -> None:
                         )
                         secs = float(st["wall_s"])
                     futs = []
+                    answers = []
                     for seq in seqs:
                         if seq and seq[-1] == EOS:
                             raw = tok.decode(seq, skip_special_tokens=False, clean_up_tokenization_spaces=False)
                             ans = _extract_final_text(raw)
+                            answers.append(ans)
                             futs.append(pool.submit(_grade_item, row, ans))
                         else:
+                            answers.append("")
                             futs.append(None)
-                    for s_i, (seq, fut) in enumerate(zip(seqs, futs, strict=True)):
+                    for s_i, (seq, ans, fut) in enumerate(zip(seqs, answers, futs, strict=True)):
                         stop = "eos" if (seq and seq[-1] == EOS) else "length"
                         if fut is not None:
                             ok, diag = fut.result()
@@ -591,6 +679,7 @@ def main(argv: list[str] | None = None) -> None:
                             "seconds": round(secs, 4),
                             "passed": bool(ok),
                             "diag": diag,
+                            "final_text": ans,
                         }
                         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                         recs.append(rec)

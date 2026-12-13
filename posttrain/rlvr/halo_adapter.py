@@ -288,6 +288,7 @@ def register_synhalo_rlvr_environments(*, override: bool = False) -> list[str]:
         ("synhalo_subagent_delegation", "subagent_delegation"),
         ("synhalo_ontology_lean", "ontology_lean"),
         ("synhalo_biasbench", "biasbench"),
+        ("synhalo_llm_research_eng", "llm_research_eng"),
     ]
     for env_name, dom in public_names:
         register_environment(

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import runpy
+import shutil
 from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
@@ -96,6 +97,9 @@ def optional_dependencies():
     toolchain = ontology.discover_lean_toolchain()
     if toolchain is None or not (toolchain[0] / "lib/lean").is_dir():
         skipped["ontology_lean"] = "Lean 4 toolchain absent from ELAN_HOME and PATH"
+    if os.getenv("HALO_SANDBOX_BACKEND", "").strip().lower() == "baseten" and shutil.which("bwrap") is None:
+        skipped["rsie_kernels"] = "Local bwrap absent for core-pinned CPU timing under remote Baseten backend"
+        skipped["hunch_ranker"] = "Local bwrap absent for core-pinned CPU timing under remote Baseten backend"
     return skipped
 
 
@@ -117,9 +121,10 @@ def research_rows(seed: int) -> dict:
         )
 
     # Fused and plain normalization stay together, as do attention and its softmax subproblem.
-    for task in rsie_kernels.tasks():
-        split = "eval" if "layernorm" in task.task_id else "train"
-        add(split, task.family, task.task_id, task.prompt)
+    if "rsie_kernels" not in rows["skipped"]:
+        for task in rsie_kernels.tasks():
+            split = "eval" if "layernorm" in task.task_id else "train"
+            add(split, task.family, task.task_id, task.prompt)
 
     # Only the simulator owns repairs. Its threshold circuit and both filter variants use the same idle count rule.
     planted = ("filter_16", "filter_64", "lossless_patch")
@@ -140,8 +145,9 @@ def research_rows(seed: int) -> dict:
             name = item["id"].split(":", 1)[1]
             add("train" if name == "steel" else "eval", item["domain"], name, item["prompt"])
 
-    ranker = _ranker(os.environ["HUNCH_C_ROOT"], seed).make_task()
-    add("train", ranker.family, "fr_scores", ranker.prompt)
+    if "hunch_ranker" not in rows["skipped"]:
+        ranker = _ranker(os.environ["HUNCH_C_ROOT"], seed).make_task()
+        add("train", ranker.family, "fr_scores", ranker.prompt)
 
     env = delegation.ParallelDelegationEnv()
     for name, task in env.tasks.items():

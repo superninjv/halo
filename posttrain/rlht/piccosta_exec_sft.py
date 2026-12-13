@@ -595,6 +595,9 @@ def backward_multiturn_exec_ce(
     atlas_roles: dict[tuple[int, int], str] | None = None,
     host_optimizer: Any = None,
     protect_experts: Iterable[str | tuple[int, int]] = (),
+    allowed_by_layer: dict[int, set[int]] | None = None,
+    expert_rates_by_layer: dict[int, dict[int, float]] | None = None,
+    freeze_shared: bool | None = None,
 ) -> dict[str, Any]:
     """Chunked exact pure-CE backward strictly over assistant tokens of a multi-turn trajectory.
 
@@ -640,11 +643,19 @@ def backward_multiturn_exec_ce(
 
     mask_stats: dict[str, int] = {}
     eff_policy = policy if (policy and policy != "none") else "all_non_harm"
-    allowed, freeze_shared = resolve_allowed_experts(
-        eff_policy, atlas_roles=atlas_roles, protect_experts=protect_experts
-    )
+    if allowed_by_layer is not None:
+        allowed = allowed_by_layer
+        eff_freeze_shared = bool(freeze_shared) if freeze_shared is not None else False
+    else:
+        allowed, eff_freeze_shared = resolve_allowed_experts(
+            eff_policy, atlas_roles=atlas_roles, protect_experts=protect_experts
+        )
     mask_stats = apply_expert_grad_mask(
-        stage, allowed, freeze_shared=freeze_shared, host_optimizer=host_optimizer
+        stage,
+        allowed,
+        freeze_shared=eff_freeze_shared,
+        host_optimizer=host_optimizer,
+        expert_rates_by_layer=expert_rates_by_layer,
     )
 
     return {

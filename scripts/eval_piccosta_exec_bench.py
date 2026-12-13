@@ -35,7 +35,7 @@ DEFAULT_PORT = 0  # 0 allocates an ephemeral loopback port before spawning the s
 DEFAULT_MODEL_ID = "inkling-2-mini-qah"
 DEFAULT_API_KEY = "dummy"
 DEFAULT_KV_MODE = "tq"
-DEFAULT_MAX_CONTEXT = 32768
+DEFAULT_MAX_CONTEXT = 131072  # 128K default (1.11 GB TQ global KV; pass 262144 on >=24 GB GPUs).
 DEFAULT_REASONING_EFFORT = 0.6
 DEFAULT_HEALTH_TIMEOUT_S = 180.0
 DEFAULT_HEALTH_POLL_S = 0.25

@@ -308,6 +308,7 @@ class HostBucketState:
         self.has_host_grad: bool = False
         self.deferred_part_mode: bool = False
         self.active_expert_mask: list[bool] | None = None
+        self.expert_lr_scales: list[float] | None = None
         self.max_abs_delta_u: float = 0.0
 
         dev = torch.device(gpu_device)
@@ -408,6 +409,7 @@ class HostBucketState:
         self.has_grad = False
         self.has_host_grad = False
         self.active_expert_mask = None
+        self.expert_lr_scales = None
 
     def _dequant_delta_u_gpu(self, e0: int, e1: int, device: torch.device) -> torch.Tensor:
         if self.precision == "fp32":
@@ -1305,6 +1307,7 @@ class AsyncHostTrellisOptimizer:
                 if not st.enabled or not st.has_host_grad:
                     continue
                 mask = st.active_expert_mask
+                lr_scales = st.expert_lr_scales
                 if mask is not None and not any(mask):
                     st.has_host_grad = False
                     continue
@@ -1316,6 +1319,14 @@ class AsyncHostTrellisOptimizer:
                     active_flags = [True] * st.e_b
                 else:
                     active_flags = [bool(x) for x in mask]
+                eff_rates = [
+                    float(lr_scales[ei]) if (lr_scales is not None and ei < len(lr_scales)) else 1.0
+                    for ei in range(st.e_b)
+                ]
+                active_flags = [bool(keep and eff_rates[ei] > 0.0) for ei, keep in enumerate(active_flags)]
+                if not any(active_flags):
+                    st.has_host_grad = False
+                    continue
                 if len(st.dirty_experts) != st.e_b:
                     st.dirty_experts = [False] * st.e_b
                 if len(st.nonzero_residual_experts) != st.e_b:
@@ -1326,42 +1337,47 @@ class AsyncHostTrellisOptimizer:
                         st.dirty_experts[ei] = True
                 st.step_count = max(st.expert_step_counts) if st.expert_step_counts else st.step_count
 
-                # Group contiguous active experts sharing the same step count into (e0, e1, step_c) runs.
-                runs: list[tuple[int, int, int]] = []
+                # Group contiguous active experts sharing the same (step_count, lr_rate) into runs.
+                runs: list[tuple[int, int, int, float]] = []
                 r0: int | None = None
                 r_step: int | None = None
+                r_rate: float | None = None
                 for ei, keep in enumerate(active_flags):
                     if keep:
                         sc = st.expert_step_counts[ei]
+                        rt = eff_rates[ei]
                         if r0 is None:
                             r0 = ei
                             r_step = sc
-                        elif sc != r_step:
-                            assert r_step is not None
-                            runs.append((r0, ei, r_step))
+                            r_rate = rt
+                        elif sc != r_step or rt != r_rate:
+                            assert r_step is not None and r_rate is not None
+                            runs.append((r0, ei, r_step, r_rate))
                             r0 = ei
                             r_step = sc
+                            r_rate = rt
                     elif r0 is not None:
-                        assert r_step is not None
-                        runs.append((r0, ei, r_step))
+                        assert r_step is not None and r_rate is not None
+                        runs.append((r0, ei, r_step, r_rate))
                         r0 = None
                         r_step = None
+                        r_rate = None
                 if r0 is not None:
-                    assert r_step is not None
-                    runs.append((r0, st.e_b, r_step))
+                    assert r_step is not None and r_rate is not None
+                    runs.append((r0, st.e_b, r_step, r_rate))
 
                 need_mask = 1 if st.max_abs_delta_u > 0.5 else 0
                 ft = flat_tables_cpu[bucket.bits]
                 clip_max = float(ft.abs().max().item()) + 0.5
 
                 blocks_per_expert = st.rows * (st.columns // st.block_size)
-                new_max = st.max_abs_delta_u if (mask is not None and not all(active_flags)) else 0.0
+                new_max = st.max_abs_delta_u if (not all(active_flags)) else 0.0
                 z_full = z_slices_cpu[idx] if need_mask else None
 
-                for e0, e1, step_c in runs:
+                for e0, e1, step_c, r_mult in runs:
                     bc1 = 1.0 - (st.beta1 ** step_c)
                     bc2 = 1.0 - (st.beta2 ** step_c)
-                    step_size = float(base_lr) * float(lr_scale) / bc1
+                    step_size = float(base_lr) * float(lr_scale) * float(r_mult) / bc1
                     inv_sqrt_bc2 = 1.0 / math.sqrt(bc2)
                     z_ptr = z_full[e0:e1].data_ptr() if z_full is not None else 0
                     if st.precision == "fp32":
