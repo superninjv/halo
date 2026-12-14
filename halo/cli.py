@@ -222,7 +222,12 @@ def _execute(argv: list[str], root: Path, *, cwd: Path | None, dry_run: bool, en
         return
     if cwd is not None:
         os.chdir(cwd)
-    python_path = os.pathsep.join(filter(None, [str(root), os.environ.get("PYTHONPATH")]))
+    vendored_runtime = root / "third_party" / "sglang_trellis_runtime"
+    extra_paths = [str(root)]
+    if vendored_runtime.is_dir():
+        extra_paths.append(str(vendored_runtime))
+    extra_paths.append(os.environ.get("PYTHONPATH") or "")
+    python_path = os.pathsep.join(filter(None, extra_paths))
     os.execvpe(argv[0], argv, {**os.environ, **env, "PYTHONPATH": python_path})
 
 

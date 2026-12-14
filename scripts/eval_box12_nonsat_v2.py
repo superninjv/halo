@@ -921,10 +921,12 @@ def run_generation(args: argparse.Namespace, suites_data: dict[str, list[dict[st
 
                 cached: dict[str, dict[str, Any]] = {}
                 if jsonl_path.exists():
-                    for ln in jsonl_path.read_text(encoding="utf-8").splitlines():
-                        if ln.strip():
-                            r = json.loads(ln)
-                            cached[r["id"]] = r
+                    # Split strictly on '\n' so embedded Unicode line separators (e.g. U+2028) never split a JSONL row.
+                    with jsonl_path.open("r", encoding="utf-8", newline="\n") as fh:
+                        for ln in fh:
+                            if ln.strip():
+                                r = json.loads(ln)
+                                cached[r["id"]] = r
                 cached_by_seed[seed_val] = cached
 
             # Group pending work by prompt first (`for it in items: for seed in seeds:`)
@@ -1257,19 +1259,162 @@ _REQUIRED_FP_KEYS = (
 )
 
 
+_REQUIRED_EXTERNAL_FP_KEYS = (
+    "schema",
+    "label",
+    "temperature",
+    "top_p",
+    "max_new",
+    "seed",
+    "prompts_sha256",
+)
+
+_EXTERNAL_RUNTIME_HINTS = ("llama", "gguf", "sglang", "vllm", "openai", "external", "fp8", "nvfp4")
+_NON_INKLING_MODEL_HINTS = (
+    "qwen",
+    "llama",
+    "deepseek",
+    "mistral",
+    "gemma",
+    "claude",
+    "gpt",
+    "kimi",
+    "phi",
+    "command",
+    "nemotron",
+)
+
+
+def _is_external_runtime_fp(fp: dict[str, Any]) -> bool:
+    """Return True for non-Box-12 external runtimes (llama.cpp/GGUF, peer SGLang FP8, etc.)."""
+    # Box-12 and eval_base_nvfp4_sglang write ckpt_digest + the full internal Schema-3 key set.
+    if fp.get("ckpt_digest"):
+        return False
+    rt = str(fp.get("runtime") or fp.get("backend") or "").lower()
+    if not rt:
+        return False
+    if any(h in rt for h in _EXTERNAL_RUNTIME_HINTS):
+        return True
+    return bool(fp.get("repo") or fp.get("filename") or fp.get("model") or fp.get("model_name"))
+
+
+def _is_non_inkling_model(
+    fp: dict[str, Any],
+    rec: dict[str, Any] | None = None,
+    *,
+    expected_tokenizer_sha: str | None = None,
+) -> bool:
+    """Return True when a fingerprint or record comes from a non-Inkling model (e.g. Qwen FP8).
+
+    Never decode foreign token_ids with Inkling's --base-dir tokenizer.
+    """
+    # Explicit chat template mismatch is a direct non-Inkling signal.
+    for src in (rec, fp):
+        if not isinstance(src, dict):
+            continue
+        ct = str(src.get("chat_template") or "").lower()
+        if ct and "inkling" not in ct and "synkling" not in ct:
+            return True
+
+    ident_parts: list[str] = []
+    for key in ("repo", "model", "model_name", "ckpt_name", "filename", "label"):
+        val = fp.get(key)
+        if val:
+            ident_parts.append(str(val).lower())
+    if isinstance(rec, dict):
+        for key in ("model", "model_name", "repo"):
+            val = rec.get(key)
+            if val:
+                ident_parts.append(str(val).lower())
+    joined = " ".join(ident_parts)
+
+    if any(tok in joined for tok in ("inkling", "synkling")):
+        return False
+    if any(h in joined for h in _NON_INKLING_MODEL_HINTS):
+        return True
+    if _is_external_runtime_fp(fp):
+        # External runtime whose repo/model/label does not name Inkling/Synkling is non-Inkling.
+        return True
+    if expected_tokenizer_sha and fp.get("tokenizer_sha256") and fp["tokenizer_sha256"] != expected_tokenizer_sha:
+        return True
+    return False
+
+
+def _validate_common_fp_values(
+    fp: dict[str, Any],
+    *,
+    cur_prompts_sha: str,
+    expected_suite: str | None = None,
+    expected_seed: int | None = None,
+) -> tuple[bool, str]:
+    if fp["prompts_sha256"] != cur_prompts_sha:
+        return False, f"prompts_sha256 mismatch: fp={fp['prompts_sha256']} != bundle={cur_prompts_sha}"
+    if expected_suite is not None and fp.get("suite") not in (None, "") and str(fp["suite"]) != expected_suite:
+        return False, f"suite mismatch: fp={fp['suite']!r} != expected={expected_suite!r}"
+    seed_val = fp.get("seed")
+    if isinstance(seed_val, bool) or not isinstance(seed_val, int):
+        return False, f"invalid seed in fingerprint: {seed_val!r}"
+    if expected_seed is not None and seed_val != int(expected_seed):
+        return False, f"seed mismatch: fp={seed_val} != expected={expected_seed}"
+    temp = fp.get("temperature")
+    if isinstance(temp, bool) or not isinstance(temp, (int, float)) or float(temp) < 0.0:
+        return False, f"invalid temperature in fingerprint: {temp!r}"
+    top_p = fp.get("top_p")
+    if isinstance(top_p, bool) or not isinstance(top_p, (int, float)) or not (0.0 < float(top_p) <= 1.0):
+        return False, f"invalid top_p in fingerprint: {top_p!r}"
+    max_new = fp.get("max_new")
+    if isinstance(max_new, bool) or not isinstance(max_new, int) or max_new < 0:
+        return False, f"invalid max_new in fingerprint: {max_new!r}"
+    return True, ""
+
+
 def _validate_schema3_fingerprint(
     fp: dict[str, Any],
     *,
     cur_prompts_sha: str,
     expected_tokenizer_sha: str | None = None,
+    expected_suite: str | None = None,
+    expected_seed: int | None = None,
 ) -> tuple[bool, str]:
     if fp.get("schema") != 3:
         return False, f"expected schema=3, got {fp.get('schema')!r}"
+    if _is_external_runtime_fp(fp):
+        missing_keys = [k for k in _REQUIRED_EXTERNAL_FP_KEYS if k not in fp or fp[k] in (None, "")]
+        if not (fp.get("runtime") or fp.get("backend")):
+            missing_keys.append("runtime|backend")
+        if not any(fp.get(k) for k in ("repo", "filename", "model", "model_name", "ckpt_name")):
+            missing_keys.append("repo|model")
+        if missing_keys:
+            return False, f"missing required external fingerprint keys: {missing_keys}"
+        ok_val, reason_val = _validate_common_fp_values(
+            fp,
+            cur_prompts_sha=cur_prompts_sha,
+            expected_suite=expected_suite,
+            expected_seed=expected_seed,
+        )
+        if not ok_val:
+            return False, reason_val
+        # Only enforce Inkling --base-dir tokenizer SHA on Inkling-family external models (e.g. GGUFs),
+        # never on foreign-tokenizer models (e.g. Qwen FP8).
+        if (
+            expected_tokenizer_sha is not None
+            and not _is_non_inkling_model(fp)
+            and fp.get("tokenizer_sha256")
+            and fp["tokenizer_sha256"] != expected_tokenizer_sha
+        ):
+            return False, f"tokenizer_sha256 mismatch: fp={fp['tokenizer_sha256']} != base_dir={expected_tokenizer_sha}"
+        return True, ""
     missing_keys = [k for k in _REQUIRED_FP_KEYS if k not in fp or fp[k] in (None, "")]
     if missing_keys:
         return False, f"missing required fingerprint keys: {missing_keys}"
-    if fp["prompts_sha256"] != cur_prompts_sha:
-        return False, f"prompts_sha256 mismatch: fp={fp['prompts_sha256']} != bundle={cur_prompts_sha}"
+    ok_val, reason_val = _validate_common_fp_values(
+        fp,
+        cur_prompts_sha=cur_prompts_sha,
+        expected_suite=expected_suite,
+        expected_seed=expected_seed,
+    )
+    if not ok_val:
+        return False, reason_val
     if expected_tokenizer_sha is not None and fp["tokenizer_sha256"] != expected_tokenizer_sha:
         return False, f"tokenizer_sha256 mismatch: fp={fp['tokenizer_sha256']} != base_dir={expected_tokenizer_sha}"
     return True, ""
@@ -1302,6 +1447,8 @@ def _grade_one_suite_seed(
             fp,
             cur_prompts_sha=cur_prompts_sha,
             expected_tokenizer_sha=expected_tok_sha,
+            expected_suite=sname,
+            expected_seed=seed_val if use_seed_suffix else None,
         )
         if ok_fp:
             fingerprint_verified = True
@@ -1318,48 +1465,87 @@ def _grade_one_suite_seed(
     else:
         raise RuntimeError(f"Missing fingerprint {fp_path}; refusing to grade unverified JSONL without --allow-legacy-cache.")
 
+    is_ext_fp = _is_external_runtime_fp(fp)
+    is_non_inkling_fp = _is_non_inkling_model(fp, expected_tokenizer_sha=expected_tok_sha)
     recs_by_id: dict[str, dict[str, Any]] = {}
     reparsed_ids: set[str] = set()
-    for ln in jsonl_path.read_text(encoding="utf-8").splitlines():
-        if ln.strip():
-            r = json.loads(ln)
-            # Always re-parse raw token_ids with the canonical strict `<|content_thinking|>` parser when tokenizer is available.
-            if tok is not None and isinstance(r.get("token_ids"), list):
-                seq = r["token_ids"]
-                if EOS_TOKEN_ID in seq:
-                    seq = seq[: seq.index(EOS_TOKEN_ID) + 1]
-                finished_eos = bool(seq and seq[-1] == EOS_TOKEN_ID)
-                raw = tok.decode(seq, skip_special_tokens=False, clean_up_tokenization_spaces=False)
-                parsed = parse_native_completion(raw, finished_eos=finished_eos)
-                prev_fr = r.get("finish_reason")
-                r = {
-                    **r,
-                    "finish_reason": (
-                        "eos"
-                        if finished_eos
-                        else (prev_fr if prev_fr in ("exact_loop", "rep_loop") else "length")
-                    ),
-                    "extraction_status": parsed["status"],
-                    "final_text": parsed["final_text"],
-                    "reasoning_text": parsed["reasoning_text"],
-                    "partial_final_chars": len(parsed["partial_final_text"]),
-                }
-                reparsed_ids.add(r["id"])
-            else:
-                reparsed_ids.discard(r["id"])
-            recs_by_id[r["id"]] = r
+    non_inkling_ids: set[str] = set()
+    # Split strictly on '\n' so embedded Unicode line separators (e.g. U+2028) never split a JSONL row.
+    with jsonl_path.open("r", encoding="utf-8", newline="\n") as fh:
+        for ln in fh:
+            if ln.strip():
+                r = json.loads(ln)
+                rec_suite = r.get("suite")
+                if rec_suite not in (None, "") and str(rec_suite) != sname:
+                    raise RuntimeError(
+                        f"Suite mismatch in {jsonl_path}: record {r.get('id')!r} has suite={rec_suite!r} != {sname!r}"
+                    )
+                rec_non_inkling = is_non_inkling_fp or _is_non_inkling_model(
+                    fp, r, expected_tokenizer_sha=expected_tok_sha
+                )
+                if rec_non_inkling:
+                    # Foreign-tokenizer model (e.g. Qwen FP8): NEVER decode token_ids with Inkling's tokenizer;
+                    # trust the saved final_text/raw_text directly.
+                    if "final_text" not in r and isinstance(r.get("raw_text"), str):
+                        r = {**r, "final_text": r["raw_text"] if r.get("finish_reason") == "eos" else ""}
+                    non_inkling_ids.add(r["id"])
+                    reparsed_ids.discard(r["id"])
+                elif tok is not None and isinstance(r.get("token_ids"), list) and len(r["token_ids"]) > 0:
+                    # Inkling model with raw token_ids: re-parse with the canonical strict `<|content_thinking|>` parser.
+                    seq = r["token_ids"]
+                    if EOS_TOKEN_ID in seq:
+                        seq = seq[: seq.index(EOS_TOKEN_ID) + 1]
+                        finished_eos = True
+                    elif is_ext_fp and r.get("finish_reason") == "eos":
+                        # llama-server `/completion` strips stop=[EOS_STOP_STR] from returned tokens.
+                        finished_eos = True
+                    else:
+                        finished_eos = bool(seq and seq[-1] == EOS_TOKEN_ID)
+                    raw = tok.decode(seq, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+                    if is_ext_fp and finished_eos and not raw.endswith("<|content_model_end_sampling|>"):
+                        raw += "<|content_model_end_sampling|>"
+                    parsed = parse_native_completion(raw, finished_eos=finished_eos)
+                    prev_fr = r.get("finish_reason")
+                    r = {
+                        **r,
+                        "finish_reason": (
+                            "eos"
+                            if finished_eos
+                            else (prev_fr if prev_fr in ("exact_loop", "rep_loop") else "length")
+                        ),
+                        "extraction_status": parsed["status"],
+                        "final_text": parsed["final_text"],
+                        "reasoning_text": parsed["reasoning_text"],
+                        "partial_final_chars": len(parsed["partial_final_text"]),
+                    }
+                    reparsed_ids.add(r["id"])
+                else:
+                    reparsed_ids.discard(r["id"])
+                recs_by_id[r["id"]] = r
+
+    if items and not recs_by_id and not legacy_cache:
+        raise RuntimeError(f"Empty JSONL {jsonl_path}: 0 records found for suite={sname!r}")
 
     ordered = [recs_by_id.get(it["id"]) for it in items]
     missing = sum(1 for r in ordered if r is None)
-    reparsed_all = (tok is not None) and (missing == 0) and all(it["id"] in reparsed_ids for it in items)
+    all_non_inkling = is_non_inkling_fp or (
+        bool(items) and missing == 0 and all(it["id"] in non_inkling_ids for it in items)
+    )
+    reparsed_all = (tok is not None) and (not all_non_inkling) and (missing == 0) and all(it["id"] in reparsed_ids for it in items)
+    reparse_ok = reparsed_all or all_non_inkling
     eos_n = sum(1 for r in ordered if r and r.get("finish_reason") == "eos")
     exact_loop_n = sum(1 for r in ordered if r and int(r.get("exact_period") or 0) > 0)
     rep_loop_n = sum(1 for r in ordered if r and bool(r.get("loop_flag")))
     status_counts: dict[str, int] = defaultdict(int)
     for r in ordered:
         status_counts[(r.get("extraction_status") if r else "missing") or "unknown"] += 1
+    effective_seed = (
+        int(fp["seed"])
+        if (not use_seed_suffix and isinstance(fp.get("seed"), int) and not isinstance(fp.get("seed"), bool))
+        else int(seed_val)
+    )
     common = {
-        "seed": int(seed_val),
+        "seed": effective_seed,
         "fingerprint": fp,
         "fingerprint_verified": fingerprint_verified,
         "reparsed_from_tokens": reparsed_all,
@@ -1404,7 +1590,7 @@ def _grade_one_suite_seed(
             )
         (out_dir / f"aime{suffix}_graded.json").write_text(json.dumps(graded, indent=2), encoding="utf-8")
         n_pass = sum(v[0] for v in by_sub.values())
-        valid = (missing == 0) and fingerprint_verified and reparsed_all
+        valid = (missing == 0) and fingerprint_verified and reparse_ok
         res_obj = {
             "headline_valid": valid,
             "passed": n_pass,
@@ -1425,9 +1611,9 @@ def _grade_one_suite_seed(
         bb["final_only_paired"] = bb_final["paired"]
         ref_cal = bb["refusal_calibration"]
         ref_complete = (ref_cal["n_answered"] == ref_cal["n_expected"]) and (ref_cal["provider_errors"] == 0)
-        bb["paired_headline_valid"] = bool(bb["paired_overall"].get("complete")) and fingerprint_verified and reparsed_all
+        bb["paired_headline_valid"] = bool(bb["paired_overall"].get("complete")) and fingerprint_verified and reparse_ok
         bb["suite_complete"] = (missing == 0) and bool(bb["paired_overall"].get("complete")) and ref_complete
-        bb["headline_valid"] = bb["suite_complete"] and fingerprint_verified and reparsed_all
+        bb["headline_valid"] = bb["suite_complete"] and fingerprint_verified and reparse_ok
         bb.update(common)
         (out_dir / f"biasbench{suffix}_paired.json").write_text(json.dumps(bb, indent=2), encoding="utf-8")
         print(
@@ -1486,7 +1672,7 @@ def _grade_one_suite_seed(
                 }
             )
         (out_dir / f"synrl_hard{suffix}_graded.json").write_text(json.dumps(graded, indent=2), encoding="utf-8")
-        valid = (missing == 0) and (infra_errors == 0) and fingerprint_verified and reparsed_all
+        valid = (missing == 0) and (infra_errors == 0) and fingerprint_verified and reparse_ok
         res_obj = {
             "headline_valid": valid,
             "infra_errors": infra_errors,

@@ -29,6 +29,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_VENDORED_SGLANG_RUNTIME = _REPO_ROOT / "third_party" / "sglang_trellis_runtime"
+if _VENDORED_SGLANG_RUNTIME.is_dir() and str(_VENDORED_SGLANG_RUNTIME) not in sys.path:
+    sys.path.insert(0, str(_VENDORED_SGLANG_RUNTIME))
+
 SCHEMA_VERSION = 1
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 0  # 0 allocates an ephemeral loopback port before spawning the server.
@@ -1177,8 +1182,16 @@ def main(argv: list[str] | None = None) -> int:
                         device=args.device,
                     )
                 server_log_fh = (args.out / "server.log").open("w", encoding="utf-8")
+                server_env = dict(os.environ)
+                if _VENDORED_SGLANG_RUNTIME.is_dir():
+                    vendored = str(_VENDORED_SGLANG_RUNTIME)
+                    py_parts = [p for p in server_env.get("PYTHONPATH", "").split(os.pathsep) if p]
+                    if vendored not in py_parts:
+                        py_parts.append(vendored)
+                        server_env["PYTHONPATH"] = os.pathsep.join(py_parts)
                 server_proc = subprocess.Popen(
                     server_cmd,
+                    env=server_env,
                     stdout=server_log_fh,
                     stderr=subprocess.STDOUT,
                     text=True,

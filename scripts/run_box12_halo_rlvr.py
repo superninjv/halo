@@ -34,10 +34,12 @@ from pathlib import Path
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _SCRIPT_DIR.parent
+_VENDORED_SGLANG_RUNTIME = _REPO_ROOT / "third_party" / "sglang_trellis_runtime"
 for _extra in (
     _REPO_ROOT,
     _REPO_ROOT / "posttrain",
     _REPO_ROOT / "posttrain" / "trellis",
+    *([_VENDORED_SGLANG_RUNTIME] if _VENDORED_SGLANG_RUNTIME.is_dir() else []),
     _SCRIPT_DIR,
 ):
     _s = str(_extra)
@@ -536,7 +538,7 @@ def _rollout(
     for seq, sr in zip(seqs, stop_reasons, strict=True):
         if not seq or len(seq) > eff_max_new or EOS in seq[:-1]:
             raise RuntimeError("invalid stop or empty sample")
-        if seq[-1] != EOS and sr != "exact_loop" and len(seq) != eff_max_new:
+        if seq[-1] != EOS and sr not in ("exact_loop", "drift_loop") and len(seq) != eff_max_new:
             raise RuntimeError("invalid stop or empty sample")
         if seq[-1] != EOS:
             futures.append(None)
@@ -553,16 +555,16 @@ def _rollout(
         futures.append(pool.submit(_grade, row, answer, tasks_dir) if answer.strip() else None)
     records = []
     for i, (seq, sr, future) in enumerate(zip(seqs, stop_reasons, futures, strict=True)):
-        stop = "eos" if seq[-1] == EOS else ("exact_loop" if sr == "exact_loop" else "length")
+        stop = "eos" if seq[-1] == EOS else (sr if sr in ("exact_loop", "drift_loop") else "length")
         result = (
             future.result()
             if future is not None
             else {
                 "passed": False,
-                "reward": -0.5 if stop == "exact_loop" else 0.0,
+                "reward": -0.5 if stop in ("exact_loop", "drift_loop") else 0.0,
                 "diagnostics": (
-                    "degenerate exact repetition loop"
-                    if stop == "exact_loop"
+                    f"degenerate repetition loop ({stop})"
+                    if stop in ("exact_loop", "drift_loop")
                     else ("length" if stop == "length" else "missing final answer")
                 ),
             }
@@ -692,7 +694,7 @@ def _rollout_batch(
             sr = str(res.finish_reason)
             if not seq or len(seq) > eff_max_new or len(lp) != len(seq) or EOS in seq[:-1]:
                 raise RuntimeError(f"invalid CB rollout sample len={len(seq)} lp={len(lp)} sr={sr}")
-            if seq[-1] != EOS and sr != "exact_loop" and len(seq) != eff_max_new:
+            if seq[-1] != EOS and sr not in ("exact_loop", "drift_loop") and len(seq) != eff_max_new:
                 raise RuntimeError(f"invalid CB stop sr={sr} len={len(seq)} eff_max={eff_max_new}")
             per_entry_seqs[e_idx].append(seq)
             per_entry_old[e_idx].append(lp)
@@ -738,16 +740,16 @@ def _rollout_batch(
             for s_idx, (seq, sr, fut) in enumerate(
                 zip(per_entry_seqs[e_idx], per_entry_stops[e_idx], entry_futures[e_idx], strict=True)
             ):
-                stop = "eos" if seq[-1] == EOS else ("exact_loop" if sr == "exact_loop" else "length")
+                stop = "eos" if seq[-1] == EOS else (sr if sr in ("exact_loop", "drift_loop") else "length")
                 result = (
                     fut.result()
                     if fut is not None
                     else {
                         "passed": False,
-                        "reward": -0.5 if stop == "exact_loop" else 0.0,
+                        "reward": -0.5 if stop in ("exact_loop", "drift_loop") else 0.0,
                         "diagnostics": (
-                            "degenerate exact repetition loop"
-                            if stop == "exact_loop"
+                            f"degenerate repetition loop ({stop})"
+                            if stop in ("exact_loop", "drift_loop")
                             else ("length" if stop == "length" else "missing final answer")
                         ),
                     }
@@ -907,16 +909,16 @@ class _PipelineRolloutStream:
                     records = []
                     for s_idx, (seq, sr, gf) in enumerate(zip(seqs, stops, gfuts, strict=True)):
                         round_toks += len(seq)
-                        stop = "eos" if seq[-1] == EOS else ("exact_loop" if sr == "exact_loop" else "length")
+                        stop = "eos" if seq[-1] == EOS else (sr if sr in ("exact_loop", "drift_loop") else "length")
                         result = (
                             gf.result()
                             if gf is not None
                             else {
                                 "passed": False,
-                                "reward": 0.0,
+                                "reward": -0.5 if stop in ("exact_loop", "drift_loop") else 0.0,
                                 "diagnostics": (
-                                    "degenerate exact repetition loop"
-                                    if stop == "exact_loop"
+                                    f"degenerate repetition loop ({stop})"
+                                    if stop in ("exact_loop", "drift_loop")
                                     else ("length" if stop == "length" else "missing final answer")
                                 ),
                             }
@@ -974,7 +976,7 @@ class _PipelineRolloutStream:
                     sr = str(res.finish_reason)
                     if not seq or len(seq) > eff_max_new or len(lp) != len(seq) or EOS in seq[:-1]:
                         raise RuntimeError(f"invalid CB rollout sample len={len(seq)} lp={len(lp)} sr={sr}")
-                    if seq[-1] != EOS and sr != "exact_loop" and len(seq) != eff_max_new:
+                    if seq[-1] != EOS and sr not in ("exact_loop", "drift_loop") and len(seq) != eff_max_new:
                         raise RuntimeError(f"invalid CB stop sr={sr} len={len(seq)} eff_max={eff_max_new}")
                     state["seqs"][e_idx][s_idx] = seq
                     state["old"][e_idx][s_idx] = lp
@@ -1997,7 +1999,9 @@ def _train(args, engine, weights, tok, rows, log):
                 maj_req = (k_len // 2) + 1
                 for a in range(k_len):
                     if not t1[a]:
-                        records[a]["reward"] = -0.5 if records[a]["finish_reason"] == "exact_loop" else 0.0
+                        records[a]["reward"] = (
+                            -0.5 if records[a]["finish_reason"] in ("exact_loop", "drift_loop") else 0.0
+                        )
                         records[a]["passed"] = False
                     else:
                         row_m = mat[a]
@@ -2009,7 +2013,9 @@ def _train(args, engine, weights, tok, rows, log):
                             records[a]["diagnostics"] = worst.diagnostics
                 for b in range(k_len):
                     if not t2[b]:
-                        p_records[b]["reward"] = -0.5 if p_records[b]["finish_reason"] == "exact_loop" else 0.0
+                        p_records[b]["reward"] = (
+                            -0.5 if p_records[b]["finish_reason"] in ("exact_loop", "drift_loop") else 0.0
+                        )
                         p_records[b]["passed"] = False
                     else:
                         col_m = [mat[a][b] for a in range(k_len)]

@@ -18,13 +18,12 @@ Primary benchmark:
 
 Backend auto-detection:
   1. Box-12 checkpoint (`dense.fit-*.safetensors` or `manifest.json` +
-     `SHA256SUMS`): uses `sglang_trellis.NativeBox12Engine` when available,
-     otherwise falls back natively to Halo's built-in `StandaloneInklingStage`
-     (`posttrain/trellis/heal/standalone_model.py`) with exact
-     `glob8_k4_v3_pk8` TurboQuant KV.
+     `SHA256SUMS`): uses `sglang_trellis.NativeBox12Engine` with exact
+     `glob8_k4_v3_pk8` TurboQuant KV (install `sglang-trellis` per
+     `competition/SUBMISSION.md`).
   2. Standard HF `thinkingmachines/Inkling-2-Mini`: loads natively via Halo's
      built-in `posttrain/trellis/reference/model.py` (`Model.load`) with
-     pre-dequantized BF16 expert BMM batching on GPU.
+     pre-dequantized BF16 expert BMM batching on GPU (zero extra installs).
 """
 
 from __future__ import annotations
@@ -43,7 +42,10 @@ from typing import Any
 # Ensure repo-relative imports resolve when invoked directly as `python scripts/eval_halo_submission.py`.
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _SCRIPT_DIR.parent
+_VENDORED_SGLANG_RUNTIME = _REPO_ROOT / "third_party" / "sglang_trellis_runtime"
 _EXTRA_PATHS = [str(_REPO_ROOT), str(_REPO_ROOT / "posttrain"), str(_REPO_ROOT / "posttrain" / "trellis")]
+if _VENDORED_SGLANG_RUNTIME.is_dir():
+    _EXTRA_PATHS.append(str(_VENDORED_SGLANG_RUNTIME))
 for _p in _EXTRA_PATHS:
     if _p not in sys.path:
         sys.path.insert(0, _p)
@@ -253,8 +255,14 @@ def _generate_with_sglang_trellis(
     kv_mode: str,
 ) -> dict[int, dict[str, dict[str, Any]]]:
     import torch  # noqa: PLC0415
-    from sglang_trellis.kv_cache import Box12KVCache  # noqa: PLC0415
-    from sglang_trellis.native_backend import NativeBox12Engine, load_box12_wave32_checkpoint  # noqa: PLC0415
+    try:
+        from sglang_trellis.kv_cache import Box12KVCache  # noqa: PLC0415
+        from sglang_trellis.native_backend import NativeBox12Engine, load_box12_wave32_checkpoint  # noqa: PLC0415
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "Live Box-12 checkpoint evaluation requires `sglang-trellis` (see competition/SUBMISSION.md). "
+            "CPU controls (`--controls`) and official HF Inkling-2-Mini evaluation run without it."
+        ) from exc
 
     w = load_box12_wave32_checkpoint(
         str(base_dir),

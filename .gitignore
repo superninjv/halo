@@ -118,3 +118,4 @@ keys/
 # Local scratch and background runner logs (never commit)
 .scratch/
 .piccosta-jobs/
+third_party/sglang_trellis_runtime/.build/

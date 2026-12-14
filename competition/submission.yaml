@@ -99,8 +99,8 @@ agents:
 notes: >-
   Pre-final draft on branch ft-inkling with all 5 pipeline stages natively wired into Halo CLI
   (halo run synkling/{surgery,quant,heal,eval,audit,tables}, halo launch distillation/box12-heal,
-  halo launch grpo/box12-rlvr) while active 24.46B PipelineRL HF job (6b1f44b383f78225c4a3c3ab) and
-  Colab g4-eval batched k=3 parity runs complete. Final commit will populate checkpoint, dataset,
+  halo launch grpo/box12-rlvr) while active 24.46B Rescue Forward-KL Heal + Clean RLVR and
+  Colab g4-eval/a100-eval k=3 parity runs complete. Final commit will populate checkpoint, dataset,
   eval_data, writeup, post, trajectories, and 3-seed result points and flip final_review to true before cutoff.
 limitations: >-
   Standard short-horizon suites (GSM8K 100%, MATH-500 98%, HumanEval 96.95%, synthetic exec_task 90.6%) are

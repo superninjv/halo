@@ -31,6 +31,11 @@ import tempfile
 import time
 import urllib.request
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_VENDORED_SGLANG_RUNTIME = _REPO_ROOT / "third_party" / "sglang_trellis_runtime"
+if _VENDORED_SGLANG_RUNTIME.is_dir() and str(_VENDORED_SGLANG_RUNTIME) not in sys.path:
+    sys.path.insert(0, str(_VENDORED_SGLANG_RUNTIME))
+
 EOS = 200006
 DEFAULT_EFFORT = 0.6
 DEFAULT_MAX_NEW = 2048

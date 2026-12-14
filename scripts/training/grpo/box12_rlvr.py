@@ -11,11 +11,27 @@ import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SCRIPTS_DIR = _REPO_ROOT / "scripts"
-for _p in (str(_REPO_ROOT), str(_SCRIPTS_DIR)):
+_VENDORED_SGLANG_RUNTIME = _REPO_ROOT / "third_party" / "sglang_trellis_runtime"
+_EXTRA_PATHS = [str(_REPO_ROOT), str(_SCRIPTS_DIR)]
+if _VENDORED_SGLANG_RUNTIME.is_dir():
+    _EXTRA_PATHS.append(str(_VENDORED_SGLANG_RUNTIME))
+for _p in _EXTRA_PATHS:
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 from run_box12_halo_rlvr import main as _run_main  # noqa: E402
+
+
+_BOOLEAN_OPTIONAL_KEYS = frozenset(
+    {
+        "train_tables",
+        "train_controllers",
+        "train_sconv",
+        "train_queries",
+        "freeze_router_on_aux",
+        "pipeline_rl",
+    }
+)
 
 
 def _yaml_to_argv(cfg: dict[str, Any]) -> list[str]:
@@ -24,10 +40,14 @@ def _yaml_to_argv(cfg: dict[str, Any]) -> list[str]:
     for raw_key, val in cfg.items():
         if val is None:
             continue
-        flag = "--" + str(raw_key).strip().lstrip("-").replace("_", "-")
+        norm_key = str(raw_key).strip().lstrip("-").replace("-", "_")
+        kebab = norm_key.replace("_", "-")
+        flag = "--" + kebab
         if isinstance(val, bool):
             if val:
                 argv.append(flag)
+            elif norm_key in _BOOLEAN_OPTIONAL_KEYS:
+                argv.append("--no-" + kebab)
         elif isinstance(val, list):
             for item in val:
                 argv.extend([flag, str(item)])

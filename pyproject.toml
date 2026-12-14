@@ -147,8 +147,8 @@ explicit = true
 # so the format-only diff is small. Vendored / third-party trees are excluded.
 target-version = "py312"
 line-length = 119
-# docker/vllm/parity/fixtures carries hub remote-code modules verbatim.
-extend-exclude = ["docker/vllm/parity/fixtures"]
+# docker/vllm/parity/fixtures carries hub remote-code modules verbatim; third_party carries vendored runtimes.
+extend-exclude = ["docker/vllm/parity/fixtures", "third_party"]
 
 [tool.ruff.lint]
 # E,F,W,I = pycodestyle/pyflakes/isort; UP = pyupgrade; B = bugbear; C4 = comprehensions;
@@ -223,3 +223,4 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["halo"]
+dev-mode-dirs = [".", "third_party/sglang_trellis_runtime"]
