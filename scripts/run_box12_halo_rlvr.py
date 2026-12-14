@@ -1581,10 +1581,14 @@ def _train(args, engine, weights, tok, rows, log):
         with _cuda_device_ctx(stage.device):
             if host is not None:
                 host.wait_step()
-                stage.resnap_trellis(opt, only_dirty=True)
-                stage.clear_step_weight_cache()
-                if sync_actor:
-                    sync(stage, weights, verify_complete=True, dirty_only=True)
+                # Pause GPU 0 actor during resnap_trellis so cudaHostAlloc / Triton JIT / DMA on GPU 1
+                # can never race with GPU 0 CUDAGraph capture/replay.
+                pause_ctx = pipe.pause_for_weight_sync(bump_epoch=False) if pipe is not None else contextlib.nullcontext()
+                with pause_ctx:
+                    stage.resnap_trellis(opt, only_dirty=True)
+                    stage.clear_step_weight_cache()
+                    if sync_actor:
+                        sync(stage, weights, verify_complete=True, dirty_only=True)
             ckpt_dir = args.out / tag_name
             if ckpt_dir.exists():
                 shutil.rmtree(ckpt_dir)
@@ -2235,24 +2239,30 @@ def _train(args, engine, weights, tok, rows, log):
                             stats = {**(stats or {}), "awd_l2_drift": round(awd_drift, 6)}
                         if any(not torch.equal(p[expert].detach(), before) for p, expert, before in locks):
                             raise RuntimeError("locked router row drifted")
-                        if should_resnap_now:
-                            host.wait_step()
-                            t_rs = time.perf_counter()
-                            rs_rep = stage.resnap_trellis(opt, only_dirty=True)
-                            stage.clear_step_weight_cache()
-                            resnap_info = {
-                                "resnap_s": round(time.perf_counter() - t_rs, 3),
-                                "changed_codes": int(rs_rep.get("changed_codes", 0)),
-                                "dirty_buckets": int(rs_rep.get("dirty_buckets", 0)),
-                                "changed_buckets": int(rs_rep.get("changed_buckets", 0)),
-                            }
                         chunk_dirty = True
                         version += 1
-                    if pipe is not None:
-                        if chunk_dirty and (should_resnap_now or (version % args.resnap_every == 0) or (pos + 1 == len(sched_all))):
-                            if host is not None:
-                                host.wait_step()
-                            with pipe.pause_for_weight_sync(bump_epoch=True):
+                    need_pipe_sync = bool(
+                        pipe is not None
+                        and chunk_dirty
+                        and (should_resnap_now or (version % args.resnap_every == 0) or (pos + 1 == len(sched_all)))
+                    )
+                    if pipe is not None and (should_resnap_now or need_pipe_sync):
+                        if host is not None:
+                            host.wait_step()
+                        # Serialize GPU 0 actor pause across BOTH resnap_trellis and weight sync so
+                        # GPU 1 pinned allocs / Triton Viterbi JIT never collide with GPU 0 CUDAGraph capture.
+                        with pipe.pause_for_weight_sync(bump_epoch=need_pipe_sync):
+                            if should_resnap_now:
+                                t_rs = time.perf_counter()
+                                rs_rep = stage.resnap_trellis(opt, only_dirty=True)
+                                stage.clear_step_weight_cache()
+                                resnap_info = {
+                                    "resnap_s": round(time.perf_counter() - t_rs, 3),
+                                    "changed_codes": int(rs_rep.get("changed_codes", 0)),
+                                    "dirty_buckets": int(rs_rep.get("dirty_buckets", 0)),
+                                    "changed_buckets": int(rs_rep.get("changed_buckets", 0)),
+                                }
+                            if need_pipe_sync:
                                 if pipe_psn_ctx is not None:
                                     pipe_psn_ctx.__exit__(None, None, None)
                                     pipe_psn_ctx = None
@@ -2275,12 +2285,25 @@ def _train(args, engine, weights, tok, rows, log):
                                             allowed_by_layer=p_allow_e,
                                         )
                                         pipe_psn_ctx.__enter__()
-                            chunk_dirty = False
-                    elif chunk_dirty and is_chunk_end:
-                        if host is not None:
+                                chunk_dirty = False
+                    else:
+                        if should_resnap_now:
+                            assert host is not None
                             host.wait_step()
-                        sync_ms = sync(stage, weights, verify_complete=True, dirty_only=True)
-                        chunk_dirty = False
+                            t_rs = time.perf_counter()
+                            rs_rep = stage.resnap_trellis(opt, only_dirty=True)
+                            stage.clear_step_weight_cache()
+                            resnap_info = {
+                                "resnap_s": round(time.perf_counter() - t_rs, 3),
+                                "changed_codes": int(rs_rep.get("changed_codes", 0)),
+                                "dirty_buckets": int(rs_rep.get("dirty_buckets", 0)),
+                                "changed_buckets": int(rs_rep.get("changed_buckets", 0)),
+                            }
+                        if chunk_dirty and is_chunk_end:
+                            if host is not None:
+                                host.wait_step()
+                            sync_ms = sync(stage, weights, verify_complete=True, dirty_only=True)
+                            chunk_dirty = False
             except torch.OutOfMemoryError as oom_exc:
                 with _cuda_device_ctx(stage.device):
                     _zero_all_grads(stage, opt, host)
