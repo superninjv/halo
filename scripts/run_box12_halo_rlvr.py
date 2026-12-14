@@ -1992,6 +1992,13 @@ def _train(args, engine, weights, tok, rows, log):
             ]
             start = time.perf_counter()
             try:
+                max_train_seq = max((len(prefix) + len(s) for s in seqs), default=0)
+                if p_pack is not None:
+                    max_train_seq = max(max_train_seq, max((len(p_pack[1]) + len(s) for s in p_pack[2]), default=0))
+                if max_train_seq > 28672:
+                    raise torch.OutOfMemoryError(
+                        f"single rollout sequence len {max_train_seq} exceeds 28672 learner 96GB backward guard"
+                    )
                 with _cuda_device_ctx(stage.device):
                     _zero_all_grads(stage, opt, host)
                     tis_cap = args.psn_tis_cap if (psn_sched is not None and args.psn_tis_cap > 0.0) else None
@@ -2377,7 +2384,8 @@ def _train(args, engine, weights, tok, rows, log):
         sys.stdout.flush()
         if pipe is not None:
             with contextlib.suppress(Exception):
-                pipe.shutdown(wait=True)
+                pipe.shutdown(wait=False)
+            pipe = None
         if version > last_saved_version:
             sys.stdout.write(
                 f"[emergency-save] exporting ckpt_latest at R{last_round} (version={version})...\n"

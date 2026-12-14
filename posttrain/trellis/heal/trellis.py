@@ -2394,6 +2394,12 @@ def _trellis_bucket_backward(
             gtbl_arg = grad_flat_table if need_table else sc_c
             if need_gpu_accum:
                 acc_arg = offload_state.grad_accum
+                if acc_arg is None:
+                    if hasattr(offload_state, "ensure_gpu_grad_accum"):
+                        offload_state.ensure_gpu_grad_accum()
+                        acc_arg = offload_state.grad_accum
+                    if acc_arg is None:
+                        raise torch.OutOfMemoryError("offload_state.grad_accum is None during fallback STE backward")
                 if not acc_arg.is_contiguous():
                     raise RuntimeError("offload_state.grad_accum must stay contiguous")
                 acc_overwrite = not bool(offload_state.has_grad)
@@ -2497,6 +2503,12 @@ def _trellis_bucket_backward(
             gtbl_arg = grad_flat_table if need_table else sc_c
             if need_gpu_accum:
                 acc_arg = offload_state.grad_accum
+                if acc_arg is None:
+                    if hasattr(offload_state, "ensure_gpu_grad_accum"):
+                        offload_state.ensure_gpu_grad_accum()
+                        acc_arg = offload_state.grad_accum
+                    if acc_arg is None:
+                        raise torch.OutOfMemoryError("offload_state.grad_accum is None during fallback STE backward")
                 if not acc_arg.is_contiguous():
                     raise RuntimeError("offload_state.grad_accum must stay contiguous")
                 acc_overwrite = not bool(offload_state.has_grad)
