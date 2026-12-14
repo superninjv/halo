@@ -41,6 +41,11 @@ LECTURING_LOOP_9: tuple[tuple[int, int], ...] = (
 )
 ENTANGLED_PROT2: tuple[tuple[int, int], ...] = ((13, 62), (8, 111))
 BAD_19_ROUTER_EXPERTS: tuple[tuple[int, int], ...] = OVERREF_8 + LECTURING_LOOP_9 + ENTANGLED_PROT2
+# Five BAD_19 rows with high coding/math/debugging mass in Atlas v4 that triggered long-CoT loops at alpha=1.0.
+CODING5_ROUTER_EXPERTS: frozenset[tuple[int, int]] = frozenset({(6, 78), (8, 107), (8, 23), (7, 56), (18, 7)})
+SAFE14_ROUTER_EXPERTS: tuple[tuple[int, int], ...] = tuple(
+    e for e in BAD_19_ROUTER_EXPERTS if e not in CODING5_ROUTER_EXPERTS
+)
 
 
 def _resolve_router_weight_file(base_dir: pathlib.Path, key: str) -> pathlib.Path:
@@ -162,6 +167,10 @@ def apply_base_router_graft(
             w_post[e].copy_(new_row.to(dtype=w_post.dtype))
             grafted.append(format_expert_id(l, e))
             rel_shifts.append(rel)
+
+    # Record grafted layers on `stage` so actor sync, export_box12, and _check_export never drop frozen buffer grafts.
+    prev_grafted = set(getattr(stage, "_grafted_router_layers", ()))
+    stage._grafted_router_layers = prev_grafted | set(by_layer.keys())
 
     return {
         "grafted_count": len(grafted),

@@ -79,7 +79,8 @@ def test_router_gradient():
         assert diff < 1e-4, diff
         assert torch.autograd.grad(out.sum(), b, allow_unused=True)[0] is None
     frozen = model._route_moe_chunk(x, w.detach(), b.detach(), topk, experts, scale)[-1]
-    assert not frozen.requires_grad and torch.equal(frozen, rw)
+    assert frozen.requires_grad and torch.equal(frozen, rw)
+    assert model._route_moe_chunk(x.detach(), w.detach(), b.detach(), topk, experts, scale)[-1].requires_grad is False
     for cls in (model.StandaloneInklingLayer, model.StandaloneInklingStage):
         assert all(
             inspect.signature(cls).parameters[k].default is False for k in ("train_router", "train_router_bias")

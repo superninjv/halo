@@ -1242,8 +1242,9 @@ def _route_moe_chunk(
     route_scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     tc = x_c.shape[0]
-    # Frozen routers also stop the routing contribution to dx, as in QAH.
-    router_input = x_c if gate_weight.requires_grad else x_c.detach()
+    # Keep the differentiable routing-weight path through x_c even when gate_weight is frozen
+    # so upstream layers and MoE experts receive exact routing activation gradients during rescue/RL.
+    router_input = x_c
     scores = torch.sigmoid(F.linear(router_input.float(), gate_weight))
     with torch.no_grad():
         chosen = torch.topk(scores + gate_bias, topk, dim=-1).indices
@@ -3540,10 +3541,11 @@ class StandaloneInklingStage(nn.Module):
 
     @torch.no_grad()
     def collect_raw_overrides(self) -> dict[str, torch.Tensor]:
-        """Collect all trainable continuous overrides on this stage in exact HF checkpoint shapes."""
+        """Collect all trainable continuous overrides (plus any grafted buffer routers) in exact HF shapes."""
         overrides: dict[str, torch.Tensor] = {}
         hf_map = self._hf_param_map()
         param_dict = dict(self.named_parameters())
+        buf_dict = dict(self.named_buffers())
         for local_name, hf_name in hf_map.items():
             p = param_dict.get(local_name)
             if p is None or not p.requires_grad:
@@ -3552,6 +3554,13 @@ class StandaloneInklingStage(nn.Module):
             if hf_name.endswith((".attn_sconv.weight", ".mlp_sconv.weight")) and t.ndim == 2:
                 t = t.unsqueeze(1).contiguous()
             overrides[hf_name] = t
+        for lidx in sorted(getattr(self, "_grafted_router_layers", ())):
+            local_k = f"layers.{int(lidx)}.gate_weight"
+            hf_k = f"layers.{int(lidx)}.mlp.gate.weight"
+            if hf_k not in overrides:
+                b = buf_dict.get(local_k)
+                if b is not None:
+                    overrides[hf_k] = b.detach().cpu().contiguous()
         if self.cross_pass_queries is not None and self.cross_pass_queries.requires_grad:
             overrides[f"__loop_slice__:middle_cycle_cross_pass_queries:{self.loop_slice[0]}:{self.loop_slice[1]}"] = (
                 self.cross_pass_queries.detach().cpu().contiguous()

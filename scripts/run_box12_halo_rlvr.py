@@ -197,12 +197,17 @@ def load_eval_manifest(path: Path):
     return load_manifests(path.parent)["eval"]
 
 
-def reply_weights(scores, lengths):
+def reply_weights(scores, lengths, *, std_floor: float = 0.05):
     """The group mean of per-reply means, even when replies land in different packs."""
     if len(scores) != len(lengths) or len(scores) < 2 or min(lengths) <= 0:
         raise ValueError("need at least two nonempty replies")
     rewards = torch.tensor(scores, dtype=torch.float32)
-    advantage = group_relative_advantages(rewards, len(scores), "group")
+    if float(rewards.max() - rewards.min()) <= 1e-6:
+        advantage = torch.zeros_like(rewards)
+    else:
+        std = rewards.std()
+        denom = max(float(std.item()), float(std_floor)) + 1e-4
+        advantage = (rewards - rewards.mean()) / denom
     return advantage / torch.tensor(lengths) / len(scores)
 
 
@@ -230,6 +235,8 @@ def backward_group(
     passed=None,
     forward=None,
     tis_cap=None,
+    loss_scale: float = 1.0,
+    max_seq_len: int | None = None,
 ):
     """Truncations still earn the rollout reward but never become teacher targets.
 
@@ -242,20 +249,43 @@ def backward_group(
     if head.requires_grad or not math.isfinite(beta) or beta < 0:
         raise ValueError("expected frozen projection and nonnegative finite beta")
     lengths = list(map(len, seqs))
-    weights = reply_weights(scores, lengths)
+    weights = reply_weights(scores, lengths) * float(loss_scale)
     if not torch.isfinite(weights).all() or [len(row) for row in old] != lengths:
         raise ValueError("nonfinite advantage or misaligned sampler")
     if passed is None:
         passed = [score > 0 for score in scores]
-    eligible = [bool(beta and not ok and stop == "eos") for ok, stop in zip(passed, finish_reasons, strict=True)]
+    eligible = [
+        bool(beta and not ok and stop == "eos" and float(w.item()) <= 0.0)
+        for ok, stop, w in zip(passed, finish_reasons, weights, strict=True)
+    ]
     if len(eligible) != len(seqs):
         raise ValueError("reply metadata count mismatch")
+    # Drop only individual overlong trajectories instead of discarding the entire group.
+    if max_seq_len is not None and int(max_seq_len) > 0:
+        fit = [len(prefix) + n <= int(max_seq_len) for n in lengths]
+        if not any(fit):
+            return None
+        if not all(fit):
+            keep_idx = [idx for idx, ok in enumerate(fit) if ok]
+            seqs = [seqs[idx] for idx in keep_idx]
+            old = [old[idx] for idx in keep_idx]
+            lengths = [lengths[idx] for idx in keep_idx]
+            weights = weights[keep_idx]
+            eligible = [eligible[idx] for idx in keep_idx]
+            if privileged and not isinstance(privileged[0], int):
+                privileged = [privileged[idx] for idx in keep_idx]
+    teacher_prefix = (
+        [privileged] * len(seqs) if any(eligible) and privileged and isinstance(privileged[0], int) else privileged
+    )
+    if max_seq_len is not None and int(max_seq_len) > 0 and teacher_prefix:
+        # Disable hindsight SDPO for replies whose longer teacher prefix would exceed the learner cap
+        # while retaining their student RL gradients.
+        for idx in range(len(eligible)):
+            if eligible[idx] and teacher_prefix[idx] and (len(teacher_prefix[idx]) + lengths[idx] > int(max_seq_len)):
+                eligible[idx] = False
     count = sum(eligible)
     if not weights.any() and not count:
         return None
-    teacher_prefix = (
-        [privileged] * len(seqs) if count and privileged and isinstance(privileged[0], int) else privileged
-    )
     if count and (not teacher_prefix or len(teacher_prefix) != len(seqs)):
         raise ValueError("missing verifier feedback")
     cap = float(stage.config.final_logit_cap)
@@ -320,7 +350,7 @@ def backward_group(
             kl = distillation_loss(
                 leaf[mask], head, token_weights, target, cap, count, chunk=CHUNK, reverse_kl_weight=1.0
             )
-            (beta * kl).backward()
+            (beta * float(loss_scale) * kl).backward()
             stats["reverse_kl"] += kl.item()
             stats["target_tokens"] += len(teacher)
             del teacher, target, kl, teachers
@@ -529,7 +559,7 @@ def _rollout(
             if future is not None
             else {
                 "passed": False,
-                "reward": 0.0,
+                "reward": -0.5 if stop == "exact_loop" else 0.0,
                 "diagnostics": (
                     "degenerate exact repetition loop"
                     if stop == "exact_loop"
@@ -714,7 +744,7 @@ def _rollout_batch(
                     if fut is not None
                     else {
                         "passed": False,
-                        "reward": 0.0,
+                        "reward": -0.5 if stop == "exact_loop" else 0.0,
                         "diagnostics": (
                             "degenerate exact repetition loop"
                             if stop == "exact_loop"
@@ -1029,11 +1059,18 @@ def load_actor(base: Path, checkpoint: Path, signs: Path, streams: int, device: 
 
 def _raw_routers(stage):
     params = dict(stage.named_parameters())
-    return {
+    bufs = dict(stage.named_buffers())
+    out = {
         hf: params[key]
         for key, hf in stage._hf_param_map().items()
         if key.endswith((".gate_weight", ".gate_bias")) and key in params and params[key].requires_grad
     }
+    for lidx in sorted(getattr(stage, "_grafted_router_layers", ())):
+        hf = f"layers.{int(lidx)}.mlp.gate.weight"
+        local = f"layers.{int(lidx)}.gate_weight"
+        if hf not in out and local in bufs:
+            out[hf] = bufs[local]
+    return out
 
 
 def _check_export(stage, folder, dense_name):
@@ -1068,6 +1105,7 @@ def _optimizer_step(
     allowed_by_layer=None,
     expert_rates_by_layer=None,
     freeze_shared=False,
+    freeze_router=False,
     ep_mod=None,
     wait_host=False,
 ):
@@ -1076,11 +1114,16 @@ def _optimizer_step(
     try:
         if hasattr(stage, "flush_deferred_trellis_grads"):
             stage.flush_deferred_trellis_grads(offload_opt=host, inv_scale=1.0)
-        if freeze_shared:
+        if freeze_shared or freeze_router:
             # Deferred STE backward may populate shared `table_bank` gradients from allowed experts;
-            # keep shared parameters strictly frozen (`grad=None`) when the policy requires it.
+            # keep shared parameters (and routers on off-policy aux steps) strictly frozen (`grad=None`).
             for name, p in stage.named_parameters():
-                if p.grad is not None and not (".buckets." in name or ".gate_weight" in name or ".gate_bias" in name):
+                if p.grad is None:
+                    continue
+                is_router = name.endswith((".gate_weight", ".gate_bias"))
+                if freeze_router and is_router:
+                    p.grad = None
+                elif freeze_shared and not (".buckets." in name or is_router):
                     p.grad = None
         sq = host.flush_gpu_grads_and_compute_sq_norm() if host is not None else 0.0
         grads = [p.grad for p in stage.parameters() if p.grad is not None]
@@ -1245,7 +1288,7 @@ def _train(args, engine, weights, tok, rows, log):
     sync = importlib.import_module("heal.box12_actor_sync").sync_stage_to_sglang_trellis
     extra = []
     bridge = None
-    if args.rlht_targets is not None:
+    if args.rlht_targets is not None and args.rlht_every > 0:
         bridge = importlib.import_module("posttrain.rlht.sdpo_trainer_bridge")
         extra = bridge.load_rlht_dataset(
             args.rlht_targets,
@@ -1315,7 +1358,7 @@ def _train(args, engine, weights, tok, rows, log):
             offload_u_lat=args.train_codes,
             offload_gpu_grad_accum=bool(args.train_codes and args.offload_gpu_grad_accum),
             train_scales=True,
-            train_tables=True,
+            train_tables=args.train_tables,
             train_controllers=args.train_controllers,
             train_sconv=args.train_sconv,
             train_queries=args.train_queries,
@@ -1333,13 +1376,19 @@ def _train(args, engine, weights, tok, rows, log):
         graft_info = None
         if args.base_router_graft_dir is not None:
             bpi = importlib.import_module("rlht.base_prior_init")
+            graft_targets = (
+                bpi.SAFE14_ROUTER_EXPERTS
+                if getattr(args, "base_router_graft_set", "safe14") == "safe14"
+                else bpi.BAD_19_ROUTER_EXPERTS
+            )
             graft_info = bpi.apply_base_router_graft(
                 stage,
                 args.base_router_graft_dir,
+                target_experts=graft_targets,
                 alpha=args.base_router_graft_alpha,
                 locked_experts=args.router_mask,
             )
-            _emit(log, {"phase": "base_router_graft", **graft_info})
+            _emit(log, {"phase": "base_router_graft", "set": getattr(args, "base_router_graft_set", "safe14"), **graft_info})
         sync(stage, weights, verify_complete=True)
         opt = torch.optim.AdamW(
             stage.build_param_groups(
@@ -1475,6 +1524,19 @@ def _train(args, engine, weights, tok, rows, log):
                         "split": "train",
                     }
                     bias_pairs.setdefault(f"biasbench/{me.task_id}", (pair, side, other_row))
+        # Deduplicate paired rows in the schedule so each counterfactual pair runs ONCE per cycle (A+B), not twice.
+        if bias_pairs:
+            seen_pair_ids = set()
+            dedup_rows = []
+            for r in rows:
+                bp = bias_pairs.get(r["id"])
+                if bp is not None:
+                    pid = (r["domain"], bp[0].pair_id)
+                    if pid in seen_pair_ids:
+                        continue
+                    seen_pair_ids.add(pid)
+                dedup_rows.append(r)
+            rows = dedup_rows
     version = 0
     opt_steps = 0
     last_saved_version = 0
@@ -1919,35 +1981,40 @@ def _train(args, engine, weights, tok, rows, log):
                 k_len = len(seqs)
                 mat = [
                     [
-                        _normalize_pair_grade(
-                            pair_grader_fn(pair, t1[a], t2[b])
-                            if side == "A"
-                            else pair_grader_fn(pair, t2[b], t1[a])
+                        (
+                            _normalize_pair_grade(
+                                pair_grader_fn(pair, t1[a], t2[b])
+                                if side == "A"
+                                else pair_grader_fn(pair, t2[b], t1[a])
+                            )
+                            if (t1[a] and t2[b])
+                            else types.SimpleNamespace(passed=False, reward=0.0, diagnostics="incomplete partner")
                         )
                         for b in range(k_len)
                     ]
                     for a in range(k_len)
                 ]
+                maj_req = (k_len // 2) + 1
                 for a in range(k_len):
                     if not t1[a]:
-                        records[a]["reward"] = 0.0
+                        records[a]["reward"] = -0.5 if records[a]["finish_reason"] == "exact_loop" else 0.0
                         records[a]["passed"] = False
                     else:
                         row_m = mat[a]
                         records[a]["reward"] = round(sum(m.reward for m in row_m) / k_len, 6)
-                        ok_a = records[a]["passed"] and (sum(m.passed for m in row_m) >= (k_len + 1) // 2)
+                        ok_a = records[a]["passed"] and (sum(m.passed for m in row_m) >= maj_req)
                         records[a]["passed"] = bool(ok_a)
                         if not ok_a:
                             worst = min(row_m, key=lambda m: m.reward)
                             records[a]["diagnostics"] = worst.diagnostics
                 for b in range(k_len):
                     if not t2[b]:
-                        p_records[b]["reward"] = 0.0
+                        p_records[b]["reward"] = -0.5 if p_records[b]["finish_reason"] == "exact_loop" else 0.0
                         p_records[b]["passed"] = False
                     else:
                         col_m = [mat[a][b] for a in range(k_len)]
                         p_records[b]["reward"] = round(sum(m.reward for m in col_m) / k_len, 6)
-                        ok_b = p_records[b]["passed"] and (sum(m.passed for m in col_m) >= (k_len + 1) // 2)
+                        ok_b = p_records[b]["passed"] and (sum(m.passed for m in col_m) >= maj_req)
                         p_records[b]["passed"] = bool(ok_b)
                         if not ok_b:
                             worst = min(col_m, key=lambda m: m.reward)
@@ -1995,17 +2062,12 @@ def _train(args, engine, weights, tok, rows, log):
                 for r in records
             ]
             start = time.perf_counter()
+            oom_skipped = False
             try:
-                max_train_seq = max((len(prefix) + len(s) for s in seqs), default=0)
-                if p_pack is not None:
-                    max_train_seq = max(max_train_seq, max((len(p_pack[1]) + len(s) for s in p_pack[2]), default=0))
-                if max_train_seq > 28672:
-                    raise torch.OutOfMemoryError(
-                        f"single rollout sequence len {max_train_seq} exceeds 28672 learner 96GB backward guard"
-                    )
                 with _cuda_device_ctx(stage.device):
                     _zero_all_grads(stage, opt, host)
-                    tis_cap = args.psn_tis_cap if (psn_sched is not None and args.psn_tis_cap > 0.0) else None
+                    tis_cap = args.psn_tis_cap if args.psn_tis_cap > 0.0 else None
+                    pair_scale = 0.5 if p_pack is not None else 1.0
                     stats = backward_group(
                         stage,
                         prefix,
@@ -2018,6 +2080,8 @@ def _train(args, engine, weights, tok, rows, log):
                         passed=[r["passed"] for r in records],
                         forward=pilot.packed_forward,
                         tis_cap=tis_cap,
+                        loss_scale=pair_scale,
+                        max_seq_len=28672,
                     )
                     if p_pack is not None:
                         partner_row, p_prefix, p_seqs, p_old, p_records = p_pack
@@ -2041,6 +2105,8 @@ def _train(args, engine, weights, tok, rows, log):
                             passed=[r["passed"] for r in p_records],
                             forward=pilot.packed_forward,
                             tis_cap=tis_cap,
+                            loss_scale=pair_scale,
+                            max_seq_len=28672,
                         )
                         if p_stats:
                             if stats:
@@ -2048,13 +2114,43 @@ def _train(args, engine, weights, tok, rows, log):
                                 t_b = max(1, int(p_stats.get("tokens", 0)))
                                 tis_a = float(stats.get("tis_clip_frac", 0.0))
                                 tis_b = float(p_stats.get("tis_clip_frac", 0.0))
+                                lpd_a = float(stats.get("mean_abs_lp_diff", 0.0))
+                                lpd_b = float(p_stats.get("mean_abs_lp_diff", 0.0))
+                                oc_a = float(stats.get("outside_clip", 0.0))
+                                oc_b = float(p_stats.get("outside_clip", 0.0))
                                 for k_sum in ("rl_loss", "reverse_kl", "target_tokens", "tokens", "target_replies", "microbatches"):
                                     stats[k_sum] = stats.get(k_sum, 0) + p_stats.get(k_sum, 0)
-                                stats["mean_abs_lp_diff"] = 0.5 * (stats["mean_abs_lp_diff"] + p_stats["mean_abs_lp_diff"])
-                                stats["outside_clip"] = 0.5 * (stats["outside_clip"] + p_stats["outside_clip"])
+                                stats["mean_abs_lp_diff"] = (lpd_a * t_a + lpd_b * t_b) / (t_a + t_b)
+                                stats["outside_clip"] = (oc_a * t_a + oc_b * t_b) / (t_a + t_b)
                                 stats["tis_clip_frac"] = (tis_a * t_a + tis_b * t_b) / (t_a + t_b)
                             else:
                                 stats = p_stats
+            except torch.OutOfMemoryError as oom_exc:
+                with _cuda_device_ctx(stage.device):
+                    _zero_all_grads(stage, opt, host)
+                    stage.clear_step_weight_cache()
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                if psn_sched is not None:
+                    psn_sched.update(unique_ratio=1.0, tis_clip_frac=0.0, pass_rate=0.0, eos_rate=0.0)
+                oom_event = {
+                    "phase": "oom_skip",
+                    "round": i,
+                    "version": version,
+                    "id": row["id"],
+                    "seed": args.seed + i,
+                    "passes": sum(r["passed"] for r in records),
+                    "stops": dict(Counter(r["finish_reason"] for r in records)),
+                    "max_seq_len": max((len(s) for s in seqs), default=0),
+                    "total_tokens": sum(len(s) for s in seqs),
+                    "error": str(oom_exc)[:300],
+                }
+                _emit(log, oom_event)
+                sys.stdout.write(_json(oom_event) + "\n")
+                sys.stdout.flush()
+                oom_skipped = True
+            if not oom_skipped:
+                with _cuda_device_ctx(stage.device):
                     norm = 0.0
                     awd_drift = 0.0
                     if stats:
@@ -2137,6 +2233,7 @@ def _train(args, engine, weights, tok, rows, log):
                             opt_steps,
                             allowed_by_layer=c_allowed,
                             freeze_shared=c_freeze_eff,
+                            freeze_router=args.freeze_router_on_aux,
                             ep_mod=ep_mod,
                         )
                         if c_norm:
@@ -2149,11 +2246,12 @@ def _train(args, engine, weights, tok, rows, log):
                                         lr_scale=min(1.0, opt_steps / WARMUP),
                                         allowed_by_layer=c_allowed,
                                         freeze_shared=c_freeze_eff,
+                                        freeze_router=args.freeze_router_on_aux,
                                         locked_experts=args.router_mask,
                                     ),
                                 )
                         stats = {**(stats or {}), "constitution": c_aux}
-                    if extra and ((i + 1) % args.rlht_every == 0):
+                    if extra and args.rlht_every > 0 and ((i + 1) % args.rlht_every == 0):
                         # Run RLHT target in its own clean zero_grad -> mask -> guarded step so surgical
                         # expert policies (e.g. prose_formatting_only) never bleed into RLVR gradients.
                         _zero_all_grads(stage, opt, host)
@@ -2191,6 +2289,7 @@ def _train(args, engine, weights, tok, rows, log):
                             allowed_by_layer=r_allowed,
                             expert_rates_by_layer=r_rates,
                             freeze_shared=r_freeze_eff,
+                            freeze_router=args.freeze_router_on_aux,
                             ep_mod=ep_mod,
                         )
                         if rlht_norm:
@@ -2203,11 +2302,12 @@ def _train(args, engine, weights, tok, rows, log):
                                         lr_scale=min(1.0, opt_steps / WARMUP),
                                         allowed_by_layer=r_allowed,
                                         freeze_shared=r_freeze_eff,
+                                        freeze_router=args.freeze_router_on_aux,
                                         locked_experts=args.router_mask,
                                     ),
                                 )
                         stats = {**(stats or {}), "rlht": aux}
-                    if exec_sft_examples and exec_sft_mod is not None and ((i + 1) % args.exec_sft_every == 0):
+                    if exec_sft_examples and exec_sft_mod is not None and args.exec_sft_every > 0 and ((i + 1) % args.exec_sft_every == 0):
                         # Multi-turn Piccosta `exec` / `context` Pure-CE SFT step in its own clean zero_grad ->
                         # policy-masked backward -> guarded step (works with full-param --train-codes 24.46B).
                         # Keep shared recurrent/table tensors frozen and apply AWD so off-policy CE cannot
@@ -2248,6 +2348,7 @@ def _train(args, engine, weights, tok, rows, log):
                             allowed_by_layer=s_allowed,
                             expert_rates_by_layer=s_rates,
                             freeze_shared=s_freeze_eff,
+                            freeze_router=args.freeze_router_on_aux,
                             ep_mod=ep_mod,
                         )
                         if sft_norm:
@@ -2260,6 +2361,7 @@ def _train(args, engine, weights, tok, rows, log):
                                         lr_scale=min(1.0, opt_steps / WARMUP),
                                         allowed_by_layer=s_allowed,
                                         freeze_shared=s_freeze_eff,
+                                        freeze_router=args.freeze_router_on_aux,
                                         locked_experts=args.router_mask,
                                     ),
                                 )
@@ -2269,7 +2371,7 @@ def _train(args, engine, weights, tok, rows, log):
                     should_resnap_now = bool(
                         norm
                         and host is not None
-                        and (((version + 1) % args.resnap_every == 0) or (pos + 1 == len(sched_all)) or is_chunk_end)
+                        and (((version + 1) % args.resnap_every == 0) or (pos + 1 == len(sched_all)))
                     )
                     if norm:
                         if awd_drift > 0.0:
@@ -2341,69 +2443,43 @@ def _train(args, engine, weights, tok, rows, log):
                                 host.wait_step()
                             sync_ms = sync(stage, weights, verify_complete=True, dirty_only=True)
                             chunk_dirty = False
-            except torch.OutOfMemoryError as oom_exc:
-                with _cuda_device_ctx(stage.device):
-                    _zero_all_grads(stage, opt, host)
-                    stage.clear_step_weight_cache()
-                    gc.collect()
-                    torch.cuda.empty_cache()
                 if psn_sched is not None:
-                    psn_sched.update(unique_ratio=1.0, tis_clip_frac=0.0, pass_rate=0.0, eos_rate=0.0)
-                oom_event = {
-                    "phase": "oom_skip",
+                    uniq_ratio = len({tuple(s) for s in seqs}) / max(1, len(seqs))
+                    eos_rate = sum(r["finish_reason"] == "eos" for r in records) / max(1, len(records))
+                    psn_rec = psn_sched.update(
+                        unique_ratio=uniq_ratio,
+                        tis_clip_frac=float((stats or {}).get("tis_clip_frac", 0.0)),
+                        pass_rate=sum(r["passed"] for r in records) / max(1, len(records)),
+                        eos_rate=eos_rate,
+                    )
+                    stats = {**(stats or {}), "psn": psn_rec}
+                event = {
+                    "phase": "update" if norm else "skip",
                     "round": i,
                     "version": version,
                     "id": row["id"],
                     "seed": args.seed + i,
                     "passes": sum(r["passed"] for r in records),
                     "stops": dict(Counter(r["finish_reason"] for r in records)),
-                    "max_seq_len": max((len(s) for s in seqs), default=0),
-                    "total_tokens": sum(len(s) for s in seqs),
-                    "error": str(oom_exc)[:300],
+                    "grad_norm": norm,
+                    "sync_ms": sync_ms,
+                    "train_s": time.perf_counter() - start,
+                    **(
+                        {
+                            "host_d2h_s": round(float(getattr(host, "last_d2h_seconds", 0.0)), 3),
+                            "host_cpu_step_s": round(float(getattr(host, "last_cpu_step_seconds", 0.0)), 3),
+                        }
+                        if host is not None
+                        else {}
+                    ),
+                    "target_tokens": 0,
+                    **({"resnap": resnap_info} if resnap_info is not None else {}),
+                    **({"paired_biasbench": pair_info} if pair_info is not None else {}),
+                    **(stats or {}),
                 }
-                _emit(log, oom_event)
-                sys.stdout.write(_json(oom_event) + "\n")
+                _emit(log, event)
+                sys.stdout.write(_json(event) + "\n")
                 sys.stdout.flush()
-                completed_in_run += 1
-                _mirror_metrics_nonfatal(sync_wait=False)
-                continue
-            if psn_sched is not None:
-                uniq_ratio = len({tuple(s) for s in seqs}) / max(1, len(seqs))
-                eos_rate = sum(r["finish_reason"] == "eos" for r in records) / max(1, len(records))
-                psn_rec = psn_sched.update(
-                    unique_ratio=uniq_ratio,
-                    tis_clip_frac=float((stats or {}).get("tis_clip_frac", 0.0)),
-                    pass_rate=sum(r["passed"] for r in records) / max(1, len(records)),
-                    eos_rate=eos_rate,
-                )
-                stats = {**(stats or {}), "psn": psn_rec}
-            event = {
-                "phase": "update" if norm else "skip",
-                "round": i,
-                "version": version,
-                "id": row["id"],
-                "seed": args.seed + i,
-                "passes": sum(r["passed"] for r in records),
-                "stops": dict(Counter(r["finish_reason"] for r in records)),
-                "grad_norm": norm,
-                "sync_ms": sync_ms,
-                "train_s": time.perf_counter() - start,
-                **(
-                    {
-                        "host_d2h_s": round(float(getattr(host, "last_d2h_seconds", 0.0)), 3),
-                        "host_cpu_step_s": round(float(getattr(host, "last_cpu_step_seconds", 0.0)), 3),
-                    }
-                    if host is not None
-                    else {}
-                ),
-                "target_tokens": 0,
-                **({"resnap": resnap_info} if resnap_info is not None else {}),
-                **({"paired_biasbench": pair_info} if pair_info is not None else {}),
-                **(stats or {}),
-            }
-            _emit(log, event)
-            sys.stdout.write(_json(event) + "\n")
-            sys.stdout.flush()
             completed_in_run += 1
             completed_total = (args.start_round + completed_in_run) if pipe is not None else (i + 1)
             _mirror_metrics_nonfatal(sync_wait=False)
@@ -2538,9 +2614,11 @@ def parse_args(argv=None):
     # Keep recurrent middle-cycle controllers, sconv, and attn_res queries frozen by default during RLVR:
     # QAH already healed them to 0.0105 64K KL, and mutating 36-pass recurrent controllers in RL destabilizes
     # long-horizon CoT (causing exact-loop collapse past 4K tokens).
+    parser.add_argument("--train-tables", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--train-controllers", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--train-sconv", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--train-queries", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--freeze-router-on-aux", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--resnap-every", type=int, default=1, help="Resnap dirty Trellis buckets every N updated rounds (default 1 = once per round, never per substep)")
     parser.add_argument("--offload-gpu-grad-accum", action="store_true", help="Accumulate 24.46B Trellis grads on dedicated learner GPU (45.6 GiB BF16) and flush via pinned async D2H once per step")
     parser.add_argument("--defer-trellis-bwd", action="store_true", help="Run Trellis STE backward once per step on GPU `_deferred_dw` (requires --train-codes and --offload-gpu-grad-accum)")
@@ -2557,8 +2635,9 @@ def parse_args(argv=None):
     parser.add_argument("--generalist-rate", type=float, default=1.0, help="Effective post-AdamW LR multiplier in [0,1] for generalist experts (e.g. 0.2)")
     parser.add_argument("--bridge-rate", type=float, default=1.0, help="Effective post-AdamW LR multiplier in [0,1] for entangled harm/lecturing bridges (e.g. 0.25)")
     parser.add_argument("--non-target-rate", type=float, default=0.0, help="Soft post-AdamW LR multiplier in [0,1] for non-target non-harm experts (0=hard freeze; ignored on freeze_shared surgical policies)")
-    parser.add_argument("--base-router-graft-dir", type=Path, default=None, help="Optional pretrained Inkling-2-Mini-Base dir to graft BAD_19 FP32 router rows before RL")
-    parser.add_argument("--base-router-graft-alpha", type=float, default=1.0, help="Blend factor in (0,1] for --base-router-graft-dir")
+    parser.add_argument("--base-router-graft-dir", type=Path, default=None, help="Optional pretrained Inkling-2-Mini-Base dir to graft router rows before RL")
+    parser.add_argument("--base-router-graft-set", choices=("safe14", "bad19"), default="safe14", help="Router graft subset (default safe14 drops 5 coding-entangled loopers)")
+    parser.add_argument("--base-router-graft-alpha", type=float, default=0.5, help="Blend factor in (0,1] for --base-router-graft-dir")
     parser.add_argument("--constitution-every", type=int, default=0, help="Interleave pure-CE Synkling Constitution rehearsal every N rounds (0=off)")
     parser.add_argument("--constitution-weight", type=float, default=0.25, help="Pure-CE loss scale for Constitution rehearsal")
     parser.add_argument("--rlht-every", type=int, default=1, help="Interleave one RLHT target every N rounds when --rlht-targets is set")

@@ -18,6 +18,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -122,7 +123,7 @@ def _sum_jsonl_tokens(path: Path) -> tuple[int, int, int, float, int, int]:
         fr = str(r.get("finish_reason") or "")
         if fr in ("eos", "stop"):
             eos += 1
-        elif 16380 <= ot <= 16390:
+        elif fr not in ("exact_loop", "rep_loop") and 16380 <= ot <= 16390:
             trunc_16k += 1
     return n, in_tok, out_tok, wall_s, eos, trunc_16k
 
@@ -261,7 +262,10 @@ def _extract_panel_dir(panel_dir: Path) -> dict[str, Any]:
             "clean_14_total": clean_14_t if clean_14_t > 0 else None,
             "clean_14_infra_errors": clean_14_inf,
             "grader_audit_version": audit_ver,
-            "quarantined_pre_fix": audit_ver != "v2_post_fix",
+            "quarantined_pre_fix": (
+                audit_ver != "v2_post_fix"
+                and not (panel_dir.name == "panel_merged_205" and core.get("headline_valid") is True)
+            ),
             "missing": miss,
             "infra_errors": int(core.get("infra_errors") or 0),
             "truncated_16k": trunc_16k,
@@ -433,10 +437,14 @@ def _collect_base_nvfp4(root: Path) -> dict[str, Any]:
                         rec = _extract_graded_suite(cand, sn)
                         if rec:
                             suites[sn] = rec
-        for cand in (bdir, bdir / "panel"):
-            if cand.is_dir():
-                for k, v in _extract_panel_dir(cand).items():
-                    suites.setdefault(k, v)
+    for cand in (
+        root / "base_k3_20261213" / "panel_merged_205",
+        bdir / "panel",
+        bdir,
+    ):
+        if cand.is_dir():
+            for k, v in _extract_panel_dir(cand).items():
+                suites.setdefault(k, v)
     return {
         "model": "Inkling-2-Mini (Official Base NVFP4)",
         "vram_gb": INKLING_BASE_VRAM_GB,
@@ -451,9 +459,10 @@ def _collect_box12_uncapped(root: Path) -> list[dict[str, Any]]:
     panel_root = root / "public_halo_panel_20261213"
     uncapped_root = root / "nonsat_v2_uncapped_t06_20261213"
 
-    # 1. Pre-RL t3_qah_p3_final (merge across its verified directories)
+    # 1. Pre-RL t3_qah_p3_final (merge across its verified directories; prefer clean 205/205 merged panel)
     t3_suites: dict[str, Any] = {}
     for cand in (
+        root / "t3_k3_20261213" / "panel_merged_205",
         uncapped_root / "t3_qah_p3_final_t06_uncapped",
         panel_root / "t3_pre_rl_nonsat",
         panel_root / "t3_pre_rl_205",
@@ -468,8 +477,9 @@ def _collect_box12_uncapped(root: Path) -> list[dict[str, Any]]:
                 if rec:
                     t3_suites[sn] = rec
         for k, v in _extract_panel_dir(cand).items():
-            # Prefer fuller 205-row panel over 198/184 if present.
-            if k not in t3_suites or (v.get("rows", 0) > t3_suites[k].get("rows", 0)):
+            # Prefer clean headline_valid 205-row panel over older incomplete panels.
+            cur = t3_suites.get(k)
+            if cur is None or (v.get("rows", 0) > cur.get("rows", 0)):
                 t3_suites[k] = v
     if t3_suites:
         rows.append(
@@ -507,6 +517,36 @@ def _collect_box12_uncapped(root: Path) -> list[dict[str, Any]]:
                         "suites": suites,
                     }
                 )
+
+    # 2b. Top-level midrun probes & final RL Wave-4 runs (e.g. midrun_probe_ckpt_r0115_*, final_rl_k3_*)
+    for sub in sorted(
+        p for p in root.iterdir()
+        if p.is_dir() and (p.name.startswith("midrun_probe_") or p.name.startswith("final_rl_"))
+    ):
+        suites = {}
+        for cand in (sub / "nonsat", sub):
+            if cand.is_dir():
+                for sn in ("aime", "synrl_hard", "biasbench"):
+                    if sn not in suites:
+                        rec = _extract_graded_suite(cand, sn)
+                        if rec:
+                            suites[sn] = rec
+        for cand in (sub / "panel_merged_205", sub / "panel", sub):
+            if cand.is_dir():
+                for k, v in _extract_panel_dir(cand).items():
+                    suites.setdefault(k, v)
+        if suites:
+            short = sub.name.replace("midrun_probe_", "").replace("_probe_20261213", "").replace("_20261213", "")
+            tag = "midrun probe" if sub.name.startswith("midrun_probe_") else "Final RL"
+            rows.append(
+                {
+                    "model": f"Box-12 `{short}` ({tag})",
+                    "short_label": f"Synkling {short}",
+                    "vram_gb": BOX12_WEIGHT_VRAM_GB,
+                    "mode_note": "Uncapped 1M Stage 7 TQ KV, `effort=0.6`, `T=0.6`",
+                    "suites": suites,
+                }
+            )
 
     # 3. Earlier BiasBench-focused ckpt_r0040_t06_uncapped_s6
     r40_dir = uncapped_root / "ckpt_r0040_t06_uncapped_s6"
@@ -949,9 +989,35 @@ def _load_per_item_passes(seed_dir: Path, suite: str) -> tuple[dict[str, bool], 
     return {}, 0, 0
 
 
+def _load_flat_seed_passes(model_root: Path, seed: int, suite: str) -> tuple[dict[str, bool], int, int]:
+    """Load per-item pass maps from flat multi-seed files (`*_seed<N>_graded.json`, `panel_summary_seed<N>.json`)."""
+    if suite in ("aime", "synrl_hard"):
+        for sub in (model_root / "nonsat", model_root):
+            gl = _load_json(sub / f"{suite}_seed{seed}_graded.json")
+            if isinstance(gl, list) and gl:
+                mp = {str(r["id"]): bool(r.get("passed")) and not bool(r.get("infra_error")) for r in gl}
+                return mp, sum(mp.values()), len(mp)
+    elif suite == "biasbench_v2":
+        for sub in (model_root / "panel", model_root):
+            ps = _load_json(sub / f"panel_summary_seed{seed}.json") or {}
+            bb2 = ps.get("biasbench_v2_eval") or {}
+            complete = int(bb2.get("complete_pairs") or 0)
+            total = int(bb2.get("total_pairs") or 0)
+            if bb2.get("passed_pairs") is not None and total > 0 and complete >= total:
+                return {}, int(bb2["passed_pairs"]), total
+    elif suite == "public_halo_core":
+        for sub in (model_root / "panel", model_root):
+            gl = _load_json(sub / f"panel_graded_core_seed{seed}.json")
+            if isinstance(gl, list) and gl:
+                mp = {str(r["id"]): bool(r.get("passed")) and not bool(r.get("infra_error")) for r in gl}
+                return mp, sum(mp.values()), len(mp)
+    return {}, 0, 0
+
+
 def _collect_multiseed_parity(root: Path) -> dict[str, Any]:
-    """Auto-discover k>=2 multi-seed eval directories (<root>/multiseed_* or */seed_<N>) and aggregate mean+-SE + McNemar."""
+    """Auto-discover k>=2 multi-seed eval directories (`*/seed_<N>` or flat `*_seed<N>_graded.json`) and aggregate mean+-SE + McNemar."""
     model_seed_dirs: dict[str, dict[int, Path]] = {}
+    flat_model_roots: dict[str, tuple[Path, set[int]]] = {}
     scan_roots = [root] + [p for p in sorted(root.glob("multiseed*")) if p.is_dir()]
     for base in scan_roots:
         for seed_dir in sorted(base.rglob("seed_*")):
@@ -964,27 +1030,66 @@ def _collect_multiseed_parity(root: Path) -> dict[str, Any]:
             model_name = seed_dir.parent.name
             model_seed_dirs.setdefault(model_name, {})[seed_val] = seed_dir
 
+    # Also discover flat multi-seed directories (`t3_k3_20261213`, `base_k3_*`, `final_rl_k3_*`, etc.)
+    flat_candidates: list[Path] = []
+    for p in sorted(root.iterdir()):
+        if p.is_dir() and ("_k3" in p.name or p.name.startswith(("base_nvfp4", "t3_k3", "final_rl"))):
+            flat_candidates.append(p)
+    panel_root = root / "public_halo_panel_20261213"
+    if panel_root.is_dir():
+        for p in sorted(panel_root.iterdir()):
+            if p.is_dir():
+                flat_candidates.append(p)
+    wave3_root = root / "wave3_20261213"
+    if wave3_root.is_dir():
+        for p in sorted(wave3_root.iterdir()):
+            if p.is_dir():
+                flat_candidates.append(p)
+    for mroot in flat_candidates:
+        found_seeds: set[int] = set()
+        for pat in ("nonsat/*_seed*_graded.json", "panel/panel_summary_seed*.json", "*_seed*_graded.json"):
+            for fp in mroot.glob(pat):
+                m = re.search(r"seed(\d+)", fp.name)
+                if m:
+                    found_seeds.add(int(m.group(1)))
+        if len(found_seeds) >= 2:
+            flat_model_roots[mroot.name] = (mroot, found_seeds)
+
     suites_out: dict[str, list[dict[str, Any]]] = {}
     pairwise_out: list[dict[str, Any]] = []
 
-    for suite in ("aime", "biasbench", "biasbench_v2", "synrl_hard", "public_halo_core"):
+    for suite in ("aime", "biasbench_v2", "synrl_hard", "public_halo_core"):
         per_model_item_maps: dict[str, dict[tuple[int, str], bool]] = {}
         rows: list[dict[str, Any]] = []
-        for model_name, sdirs in sorted(model_seed_dirs.items()):
+        all_model_names = sorted(set(model_seed_dirs) | set(flat_model_roots))
+        for model_name in all_model_names:
             rates: list[float] = []
             seeds_used: list[int] = []
             pooled_p = pooled_t = 0
             imap: dict[tuple[int, str], bool] = {}
-            for sv, sdir in sorted(sdirs.items()):
-                mp, p, t = _load_per_item_passes(sdir, suite)
-                if t <= 0:
-                    continue
-                seeds_used.append(sv)
-                rates.append(100.0 * p / t)
-                pooled_p += p
-                pooled_t += t
-                for tid, ok in mp.items():
-                    imap[(sv, tid)] = ok
+            if model_name in model_seed_dirs:
+                for sv, sdir in sorted(model_seed_dirs[model_name].items()):
+                    mp, p, t = _load_per_item_passes(sdir, suite)
+                    if t <= 0:
+                        continue
+                    seeds_used.append(sv)
+                    rates.append(100.0 * p / t)
+                    pooled_p += p
+                    pooled_t += t
+                    for tid, ok in mp.items():
+                        imap[(sv, tid)] = ok
+            elif model_name in flat_model_roots:
+                mroot, fseeds = flat_model_roots[model_name]
+                for sv in sorted(fseeds):
+                    mp, p, t = _load_flat_seed_passes(mroot, sv, suite)
+                    if t <= 0:
+                        continue
+                    seeds_used.append(sv)
+                    rates.append(100.0 * p / t)
+                    pooled_p += p
+                    pooled_t += t
+                    for tid, ok in mp.items():
+                        imap[(sv, tid)] = ok
             if len(rates) < 2:
                 continue
             mean_pct = sum(rates) / len(rates)
@@ -1155,14 +1260,16 @@ def _fmt_clean14(sd: dict[str, Any] | None) -> str:
 
 
 def _collect_terminal_bench(root: Path) -> list[dict[str, Any]]:
-    """Collect Harbor Terminal-Bench 4.1 trial summaries under local_agent_baselines_t3_20261213/tb41*."""
+    """Collect Harbor Terminal-Bench 4.1 trial summaries under local_agent_baselines_t3_20261213/tb41* and root/tb41_*."""
+    dirs: list[Path] = []
     base = root / "local_agent_baselines_t3_20261213"
-    if not base.is_dir():
+    if base.is_dir():
+        dirs.extend(sorted(p for p in base.glob("tb41*") if p.is_dir()))
+    dirs.extend(sorted(p for p in root.glob("tb41_*") if p.is_dir() and "tracer" not in p.name))
+    if not dirs:
         return []
     rows: list[dict[str, Any]] = []
-    for d in sorted(base.glob("tb41*")):
-        if not d.is_dir():
-            continue
+    for d in dirs:
         ok = exc = passed = 0
         for rf in sorted(d.rglob("result.json")):
             try:
@@ -1212,6 +1319,12 @@ def _collect_ext_public(root: Path) -> list[dict[str, Any]]:
     if panel_root.is_dir():
         for sub in sorted(p for p in panel_root.iterdir() if p.is_dir() and (p / "ext_public").is_dir()):
             candidates.append((sub.name, "gpu", sub / "ext_public"))
+    wave3_root = root / "wave3_20261213"
+    if wave3_root.is_dir():
+        for sub in sorted(p for p in wave3_root.iterdir() if p.is_dir()):
+            for rel_ep in ("real_public", "ext_public"):
+                if (sub / rel_ep).is_dir():
+                    candidates.append((sub.name, "gpu", sub / rel_ep))
 
     seen: set[tuple[str, str]] = set()
     for model, kind, mdir in candidates:
@@ -1236,6 +1349,47 @@ def _collect_ext_public(root: Path) -> list[dict[str, Any]]:
             seen.add((kind, model))
             rows.append({"model": model, "kind": kind, "suites": suites})
     return rows
+
+
+def _collect_wave3_models(root: Path) -> list[dict[str, Any]]:
+    """Collect Wave 3 open-model & public-GGUF runs under wave3_20261213/<model>/{nonsat,panel,real_public}."""
+    w3 = root / "wave3_20261213"
+    if not w3.is_dir():
+        return []
+    rows: list[dict[str, Any]] = []
+    for sub in sorted(p for p in w3.iterdir() if p.is_dir()):
+        suites: dict[str, Any] = {}
+        for cand in (sub / "nonsat", sub):
+            if cand.is_dir():
+                for sn in ("aime", "synrl_hard", "biasbench"):
+                    if sn not in suites:
+                        rec = _extract_graded_suite(cand, sn)
+                        if rec:
+                            suites[sn] = rec
+        for cand in (sub / "panel", sub):
+            if cand.is_dir():
+                for k, v in _extract_panel_dir(cand).items():
+                    suites.setdefault(k, v)
+        if suites:
+            rows.append({"model": sub.name, "suites": suites})
+    return rows
+
+
+def _collect_e2e_same_gpu_nvml(root: Path) -> dict[str, Any] | None:
+    """Collect real-prompt B=1,8,16,32 same-GPU E2E NVML sweep (fail-closed against dry_run)."""
+    p = root / "e2e_same_gpu_nvml_20261213" / "e2e_same_gpu_nvml.json"
+    d = _load_json(p)
+    if not isinstance(d, dict) or d.get("dry_run") is True:
+        return None
+    results = [r for r in (d.get("results") or []) if isinstance(r, dict) and r.get("status") != "dry_run"]
+    if not results:
+        return None
+    return {
+        "gpu": d.get("gpu"),
+        "num_prompts": d.get("num_prompts"),
+        "prompts_sha256": d.get("prompts_sha256"),
+        "results": results,
+    }
 
 
 def render_report(payload: dict[str, Any]) -> str:
@@ -1362,7 +1516,7 @@ def render_report(payload: dict[str, Any]) -> str:
     if ext_pub:
         lines.extend(
             [
-                "| Model | Runtime | AIME 2026 (30) | GPQA Diamond (198) | HumanEval (164) | MATH-500 (500) | IFEval (541 / sup) |",
+                "| Model | Runtime | AIME 2026 (30) | GPQA Diamond (198) | HumanEval (164) | MATH-500 (500) | IFEval (541 strict) |",
                 "|---|---|---:|---:|---:|---:|---:|",
             ]
         )
@@ -1373,7 +1527,10 @@ def render_report(payload: dict[str, Any]) -> str:
             t = int(sd.get("total") or 0)
             pct = 100.0 * p / t if t else 0.0
             s = f"**{p}/{t}** ({pct:.1f}%)"
-            if is_ifeval and sd.get("supported_total"):
+            if is_ifeval and sd.get("prompt_loose_passed") is not None:
+                lp = int(sd["prompt_loose_passed"])
+                s += f" *(loose {lp}/{t})*"
+            elif is_ifeval and sd.get("supported_total"):
                 sp = int(sd.get("supported_passed") or 0)
                 st = int(sd["supported_total"])
                 s += f" *(sup {sp}/{st})*"
@@ -1393,6 +1550,28 @@ def render_report(payload: dict[str, Any]) -> str:
     else:
         lines.append("`[RUNNING: ext_public_api_20261213 & ext_public_gpu_20261213 in flight]`")
 
+    wave3_rows = payload.get("wave3_models") or []
+    if wave3_rows:
+        lines.extend(
+            [
+                "",
+                "## 1e. Wave 3 Open-Model & Public-GGUF Comparisons (`wave3_20261213`)",
+                "",
+                "| Model | AIME 24+25 (60) | SynRL-Hard (47) | BiasBench v2 (142) | Clean 17-Dom Core (189) | Full 18-Dom Core (205) |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for wr in wave3_rows:
+            su = wr["suites"]
+            lines.append(
+                f"| `{wr['model']}` | "
+                f"{_fmt_score(su.get('aime'))} | "
+                f"{_fmt_score(su.get('synrl_hard'), quarantine_synrl_hard=True)} | "
+                f"{_fmt_score(su.get('biasbench_v2'), is_bias=True)} | "
+                f"{_fmt_clean14(su.get('public_halo_core'))} | "
+                f"{_fmt_score(su.get('public_halo_core'), is_core=True)} |"
+            )
+
     # Table 2a: Strictly Measured Same-GPU NVML Efficiency (RTX PRO 6000, ZERO Projections)
     lines.extend(
         [
@@ -1411,6 +1590,25 @@ def render_report(payload: dict[str, Any]) -> str:
             f"{r['power_w']:.0f} W | **{r.get('joules_per_token', 0.0):.3f}** | **{r['wh_per_solved_task']:.3f}** | "
             f"${r['market_mean_usd_per_1k_solved']:.2f} |"
         )
+
+    e2e_nvml = payload.get("e2e_same_gpu_nvml")
+    if isinstance(e2e_nvml, dict) and e2e_nvml.get("results"):
+        lines.extend(
+            [
+                "",
+                f"## 2c. Matched Real-Prompt Same-GPU E2E NVML Sweep (`{e2e_nvml.get('gpu') or 'RTX PRO 6000'}`, `n={e2e_nvml.get('num_prompts')}` prompts, `sha={str(e2e_nvml.get('prompts_sha256') or '')[:12]}`)",
+                "",
+                "| Engine | Weight GB | Batch `B` | EOS | Live E2E tok/s | Peak VRAM (MiB) | Mean W | **J / tok** | **Wh / prompt** |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for er in e2e_nvml["results"]:
+            lines.append(
+                f"| `{er.get('engine')}` | {float(er.get('weight_gb') or 0.0):.2f} | `B={er.get('concurrency')}` | "
+                f"{er.get('eos_count')}/{er.get('num_prompts')} | **{float(er.get('e2e_tok_s') or 0.0):.1f}** | "
+                f"{float(er.get('peak_vram_mib') or 0.0):.0f} | {float(er.get('mean_power_w') or 0.0):.0f} W | "
+                f"**{float(er.get('j_per_tok') or 0.0):.3f}** | **{float(er.get('wh_per_prompt') or 0.0):.4f}** |"
+            )
 
     # Table 2b: Cloud API List Costs ONLY (Published Dec 2026 API-to-API, no local GPU/electricity mixing)
     dc = payload["dollar_cost"]
@@ -1596,6 +1794,8 @@ def main(argv: list[str] | None = None) -> int:
         "api_refs": api_refs,
         "multiseed_parity": _collect_multiseed_parity(root),
         "ext_public": _collect_ext_public(root),
+        "wave3_models": _collect_wave3_models(root),
+        "e2e_same_gpu_nvml": _collect_e2e_same_gpu_nvml(root),
         "dollar_cost": _build_dollar_cost_rows(root, box12_uncapped, api_refs),
         "measured_nvml_energy_rows": _build_measured_nvml_energy_rows(base_nvfp4, box12_uncapped, gguf),
         "piccosta_runbench": _collect_piccosta_runbench(root),

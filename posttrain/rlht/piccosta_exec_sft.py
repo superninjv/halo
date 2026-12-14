@@ -149,6 +149,77 @@ def _normalize_tools(raw_tools: Any, *, remap_python_to_exec: bool) -> list[dict
     return out
 
 
+_INKLING_SPECIAL_TOKENS: tuple[str, ...] = (
+    "<|message_model|>",
+    "<|content_model_end_sampling|>",
+    "<|message_system|>",
+    "<|message_user|>",
+    "<|message_tool|>",
+)
+
+_BOLD_ONLY_SUMMARY_RE = re.compile(r"^\s*(?:\*\*[^*\n]{2,120}\*\*\s*)+$")
+
+
+def _is_bold_only_summary(text: str) -> bool:
+    """Detect encrypted-reasoning bold heading stubs (e.g. '**Fixing try-depth logic**')."""
+    s = text.strip()
+    return bool(s) and bool(_BOLD_ONLY_SUMMARY_RE.match(s))
+
+
+def _contains_inkling_marker(text: str) -> bool:
+    return any(tok in text for tok in _INKLING_SPECIAL_TOKENS)
+
+
+def _sanitize_trace_messages(msgs: Sequence[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Sanitize public multi-turn traces so broken turns never poison SFT loss masks.
+
+    - Rejects traces whose user/tool/system text contains literal Inkling special tokens
+      (which would hijack marker-based `loss_mask` and supervise raw tool stdout).
+    - Strips encrypted bold-only reasoning summary headers (`**...**`).
+    - Drops empty-text, zero-tool-call assistant turns (thinking-only stubs ending in EOS).
+    - Rejects adjacent back-to-back assistant turns (`<|content_model_end_sampling|><|message_model|>`).
+    """
+    cleaned: list[dict[str, Any]] = []
+    for raw_m in msgs:
+        role = str(raw_m.get("role") or "")
+        if role in ("system", "user", "tool"):
+            txt = str(raw_m.get("content") or "")
+            if _contains_inkling_marker(txt):
+                return None
+            cleaned.append(dict(raw_m))
+        elif role == "assistant":
+            ct = str(raw_m.get("content") or "")
+            rc = str(raw_m.get("reasoning_content") or "")
+            tcs = list(raw_m.get("tool_calls") or ())
+            if _contains_inkling_marker(ct) or _contains_inkling_marker(rc):
+                return None
+            if any(_contains_inkling_marker(json.dumps(tc, ensure_ascii=False)) for tc in tcs):
+                return None
+            if _is_bold_only_summary(rc):
+                rc = ""
+            # Drop malformed thinking-only assistant stubs that emit neither text nor a tool call.
+            if not ct.strip() and not tcs:
+                continue
+            # Never emit back-to-back assistant turns without an intervening user/tool turn.
+            if cleaned and cleaned[-1].get("role") == "assistant":
+                return None
+            am: dict[str, Any] = {"role": "assistant", "content": ct}
+            if rc.strip():
+                am["reasoning_content"] = rc.strip()
+            if tcs:
+                am["tool_calls"] = tcs
+            cleaned.append(am)
+        else:
+            cleaned.append(dict(raw_m))
+    # Drop any orphaned tool results that no longer follow an assistant turn.
+    pruned: list[dict[str, Any]] = []
+    for m in cleaned:
+        if m.get("role") == "tool" and (not pruned or pruned[-1].get("role") not in ("assistant", "tool")):
+            continue
+        pruned.append(m)
+    return pruned if pruned else None
+
+
 def parse_piccosta_trace(
     record: dict[str, Any],
     *,
@@ -156,12 +227,19 @@ def parse_piccosta_trace(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, int] | None:
     """Parse one `rl_traces.jsonl` (or pre-parsed compact) record into `(messages, tools, n_exec, n_ctx)`."""
     if isinstance(record.get("messages"), list) and "entries" not in record:
-        msgs = list(record["messages"])
+        msgs = _sanitize_trace_messages(list(record["messages"]))
+        if not msgs:
+            return None
         tools = _normalize_tools(record.get("tools"), remap_python_to_exec=remap_python_to_exec)
-        n_exec = int(record.get("n_exec") or 0)
-        n_ctx = int(record.get("n_ctx") or 0)
-        n_sub = int(record.get("n_subagent") or 0)
-        return (msgs, tools, n_exec, n_ctx) if (msgs and (n_exec > 0 or n_ctx > 0 or n_sub > 0)) else None
+        n_exec, n_ctx = _count_msg_tool_calls(msgs)
+        n_sub = sum(
+            1
+            for m in msgs
+            if m.get("role") == "assistant"
+            for tc in (m.get("tool_calls") or ())
+            if str((tc.get("function") or {}).get("name") or "") in ("subagent", "delegate")
+        )
+        return (msgs, tools, n_exec, n_ctx) if (n_exec > 0 or n_ctx > 0 or n_sub > 0) else None
     msgs: list[dict[str, Any]] = []
     n_exec = 0
     n_ctx = 0
@@ -244,6 +322,8 @@ def parse_piccosta_trace(
             txt = _extract_text(content)
             msgs.append({"role": "tool", "name": tn, "content": txt})
 
+    msgs = _sanitize_trace_messages(msgs) or []
+    n_exec, n_ctx = _count_msg_tool_calls(msgs)
     if not msgs or (n_exec == 0 and n_ctx == 0):
         return None
     tools = _normalize_tools(record.get("tools_schema"), remap_python_to_exec=remap_python_to_exec)

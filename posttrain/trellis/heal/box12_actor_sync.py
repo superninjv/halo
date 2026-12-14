@@ -168,6 +168,7 @@ def sync_stage_to_sglang_trellis(stage, w, *, verify_complete: bool = False, dir
             synced.add(id(table))
     _sync_experts(stage, w, synced, dirty_only=dirty_only)
     params = dict(stage.named_parameters())
+    bufs = dict(stage.named_buffers())
     for local_name, hf_name in stage._hf_param_map().items():
         p = params.get(local_name)
         if p is not None and p.requires_grad:
@@ -175,6 +176,16 @@ def sync_stage_to_sglang_trellis(stage, w, *, verify_complete: bool = False, dir
             dst = w.arena.view(f"raw.{hf_name}")
             dst.copy_(p.reshape_as(dst), non_blocking=True)
             synced.add(id(p))
+    # Sync any grafted frozen buffer routers so actor and learner never diverge on `--no-train-router` grafts.
+    for lidx in sorted(getattr(stage, "_grafted_router_layers", ())):
+        local_name = f"layers.{int(lidx)}.gate_weight"
+        p = params.get(local_name)
+        if p is not None and p.requires_grad:
+            continue
+        b = bufs.get(local_name)
+        if b is not None:
+            dst = w.arena.view(f"raw.layers.{int(lidx)}.mlp.gate.weight")
+            dst.copy_(b.reshape_as(dst), non_blocking=True)
     _sync_queries(stage, w, synced)
     if device.type != "cpu":
         torch.accelerator.synchronize(device)

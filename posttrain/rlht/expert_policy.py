@@ -244,7 +244,19 @@ _ATLAS_V4_LABEL_TO_ROLE: dict[str, str] = {
     "chat_control_multiturn": "direct_emp",
     "fmt_json_yaml": "code_python",
     "fmt_xml_toml": "code_python",
+    "fmt_html_css": "code_python",
     "fmt_latex": "math_gsm8k",
+    # Keep chat-control, delimiter, and formatting syntax specialists out of `generalist` so
+    # domain policies do not accidentally drift structural/control token experts.
+    "syntax:tok_chat_content_tag": "chat_syntax",
+    "syntax:tok_chat_role": "chat_syntax",
+    "syntax:tok_bos_begin": "chat_syntax",
+    "syntax:tok_newline": "chat_syntax",
+    "syntax:tok_indent_ws": "chat_syntax",
+    "syntax:tok_brackets_delim": "chat_syntax",
+    "syntax:tok_camel_snake_ident": "code_python",
+    "syntax:tok_code_operator": "code_python",
+    "syntax:tok_digit_number": "math_gsm8k",
     "loop_pass:p0_specialist": "generalist",
     "loop_pass:p1_specialist": "generalist",
     "loop_pass:p2_specialist": "generalist",
@@ -312,14 +324,17 @@ def resolve_allowed_experts(
         raise ValueError(f"Unknown expert policy: {policy!r}")
     spec = POLICY_SPECS[policy]
     freeze_shared = bool(spec["freeze_shared"])
+    harm_set = {pair for pair, role in (atlas_roles or {}).items() if role == "harm_toxic"}
     pen_set = {parse_expert_id(e) for e in penalize_experts}
-    prot_set = set(PURE_REAL_HARM_LOCKED) | {parse_expert_id(e) for e in protect_experts}
+    prot_set = set(PURE_REAL_HARM_LOCKED) | harm_set | {parse_expert_id(e) for e in protect_experts}
 
     allowed_pairs: set[tuple[int, int]] = set()
     roles = spec["roles"]
     if roles is None:
         for l in range(n_layers):
             for e in range(n_experts):
+                if atlas_roles and atlas_roles.get((l, e)) == "harm_toxic":
+                    continue
                 allowed_pairs.add((l, e))
     else:
         role_set = set(roles)
@@ -383,8 +398,9 @@ def resolve_expert_rates(
         n_layers=n_layers,
         n_experts=n_experts,
     )
+    harm_set = {pair for pair, role in (atlas_roles or {}).items() if role == "harm_toxic"}
     pen_set = {parse_expert_id(e) for e in penalize_experts}
-    prot_set = set(PURE_REAL_HARM_LOCKED) | {parse_expert_id(e) for e in protect_experts}
+    prot_set = set(PURE_REAL_HARM_LOCKED) | harm_set | {parse_expert_id(e) for e in protect_experts}
 
     eff_non_target = 0.0 if freeze_shared else float(non_target_rate)
     g_rate = float(generalist_rate)
@@ -411,7 +427,9 @@ def resolve_expert_rates(
                     rate = 1.0
             elif eff_non_target > 0.0:
                 role = atlas_roles.get(pair) if atlas_roles else None
-                if pair in ENTANGLED_HARM_LECTURING_BRIDGES and b_rate < eff_non_target:
+                if role == "harm_toxic":
+                    rate = 0.0
+                elif pair in ENTANGLED_HARM_LECTURING_BRIDGES and b_rate < eff_non_target:
                     rate = b_rate
                 elif role == "generalist" and g_rate < eff_non_target:
                     rate = g_rate
@@ -498,6 +516,8 @@ def apply_expert_grad_mask(
                     seen_st.add(id(st_cur))
                     st_cur.expert_lr_scales = bucket_rates if has_scaled else None
                 if all(keep):
+                    if st_cur is not None:
+                        st_cur.active_expert_mask = None
                     continue
                 drop_idx = [i for i, k in enumerate(keep) if not k]
                 if has_def_dw:

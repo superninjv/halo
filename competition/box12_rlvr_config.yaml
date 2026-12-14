@@ -11,7 +11,7 @@
 #     --checkpoint <box12-ckpt-dir> \
 #     --dense <box12-ckpt-dir>/dense.fit-attn-b5c-out-b5c-healed.safetensors \
 #     --tasks-dir <synoros-tasks-dir> \
-#     --atlas-path posttrain/excision/results_scaleup_master_atlas_v3/scaleup_master_atlas_g4.json \
+#     --atlas-path <atlas-dir>/deep_expert_atlas_3072_v4.json \
 #     --out ./out_24b_rlvr
 
 signs: posttrain/trellis/sm100_engine/turboquant_kv_signs_20261201.safetensors
@@ -27,38 +27,40 @@ pack_tokens: 16384
 biasbench_version: v2
 include_biasbench: true
 seed: 20261213
-beta: 0.25
+beta: 0.08
 learner_device: cuda:1
 bf16_weight_cache: none
 ac_mode: full
-pipeline_rl: true
-rollout_batch_tasks: 8
-max_inflight_tasks: 14
+pipeline_rl: false
+rollout_batch_tasks: 4
+max_inflight_tasks: 8
 train_codes: true
 offload_gpu_grad_accum: true
 defer_trellis_bwd: true
 resnap_every: 4
-train_router: true
+train_router: false
+train_tables: false
 train_controllers: false
 train_sconv: false
 train_queries: false
+freeze_router_on_aux: true
 lr_router: 2.0e-5
-lr_codes: 2.5e-3
+lr_codes: 5.0e-4
 paired_biasbench: true
 expert_policy_routing: true
 generalist_rate: 0.25
 bridge_rate: 0.25
 non_target_rate: 0.0
-psn_sigma_bias: 0.035
-psn_phenotypes: 2
+psn_sigma_bias: 0.0
+psn_phenotypes: 1
 psn_tis_cap: 2.0
-awd_weight: 0.01
-constitution_every: 8
+awd_weight: 0.0
+constitution_every: 0
 constitution_weight: 0.25
-exec_sft_every: 3
+exec_sft_every: 0
 exec_sft_weight: 0.35
 exec_sft_max_tokens: 12288
-rlht_every: 4
+rlht_every: 0
 rlht_max_tokens: 8192
 save_every: 15
 save_latest_every: 5

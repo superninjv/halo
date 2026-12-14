@@ -276,15 +276,12 @@ class AnchoredWeightDecay:
         self._anchors: list[tuple[str, torch.nn.Parameter, torch.Tensor]] = []
         self._bucket_experts: dict[int, tuple[int, tuple[int, ...]]] = {}
         if stage is not None:
-            for layer_idx, layer in enumerate(getattr(stage, "layers", ())):
-                mlp = getattr(layer, "mlp", None)
-                if mlp is None:
-                    continue
-                for part_name in ("gate_up", "down"):
-                    part = getattr(mlp, part_name, None)
-                    if part is None:
-                        continue
-                    for bucket in getattr(part, "buckets", ()):
+            iter_parts = getattr(stage, "iter_trellis_parts", None)
+            if callable(iter_parts):
+                for part in iter_parts():
+                    layer_idx = int(part.layer)
+                    b_iter = part.buckets.values() if hasattr(part.buckets, "values") else getattr(part, "buckets", ())
+                    for bucket in b_iter:
                         g_exps = tuple(int(e) for e in getattr(bucket, "global_experts", ()))
                         if not g_exps:
                             continue
@@ -292,13 +289,39 @@ class AnchoredWeightDecay:
                             bp = getattr(bucket, attr, None)
                             if isinstance(bp, torch.nn.Parameter):
                                 self._bucket_experts[id(bp)] = (layer_idx, g_exps)
+            else:
+                layers_obj = getattr(stage, "layers", ())
+                layer_items = (
+                    [(int(k), v) for k, v in layers_obj.items()]
+                    if hasattr(layers_obj, "items")
+                    else list(enumerate(layers_obj))
+                )
+                for layer_idx, layer in layer_items:
+                    mlp = getattr(layer, "mlp", None)
+                    parts_to_scan = (
+                        [getattr(mlp, pn, None) for pn in ("gate_up", "down")]
+                        if mlp is not None
+                        else [getattr(layer, pn, None) for pn in ("trellis_gate_up", "trellis_down")]
+                    )
+                    for part in parts_to_scan:
+                        if part is None:
+                            continue
+                        b_iter = part.buckets.values() if hasattr(part.buckets, "values") else getattr(part, "buckets", ())
+                        for bucket in b_iter:
+                            g_exps = tuple(int(e) for e in getattr(bucket, "global_experts", ()))
+                            if not g_exps:
+                                continue
+                            for attr in ("scale", "u_lat"):
+                                bp = getattr(bucket, attr, None)
+                                if isinstance(bp, torch.nn.Parameter):
+                                    self._bucket_experts[id(bp)] = (layer_idx, g_exps)
         if self.weight > 0.0:
             for item in params:
                 if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
                     name, p = item
                 else:
                     name, p = "", item
-                if p.requires_grad:
+                if p.requires_grad and not name.endswith("._offload_grad_anchor"):
                     self._anchors.append((name, p, p.detach().clone()))
 
     @torch.no_grad()
@@ -308,6 +331,7 @@ class AnchoredWeightDecay:
         lr_scale: float = 1.0,
         allowed_by_layer: dict[int, set[int]] | None = None,
         freeze_shared: bool = False,
+        freeze_router: bool = False,
         locked_experts: Iterable[tuple[int, int]] = PURE_REAL_HARM_LOCKED,
     ) -> float:
         """Apply policy-aware decoupled anchor pull `p += alpha * (p_init - p)` on active params."""
@@ -322,6 +346,8 @@ class AnchoredWeightDecay:
             is_router_param = name.startswith("layers.") and (
                 name.endswith(".gate_weight") or name.endswith(".gate_bias")
             )
+            if freeze_router and is_router_param:
+                continue
             if freeze_shared and name and not (is_bucket_param or is_router_param):
                 continue
             diff = p0 - p.data
