@@ -36,6 +36,13 @@ _REDACT_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("bearer_header", re.compile(r"(?i)(Authorization\s*[:=]\s*(?:Bearer|Basic|Api-Key)\s+)[^\s\"',}]+"), r"\1[REDACTED_TOKEN]"),
     ("baseten_header", re.compile(r"(?i)(X-Api-Key\s*[:=]\s*)[^\s\"',}]+"), r"\1[REDACTED_TOKEN]"),
     ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
+    ("baseten_key", re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9]{8}\.(?=[A-Za-z0-9]{24,48}(?![A-Za-z0-9_]))(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{24,48}(?![A-Za-z0-9_])"), "[REDACTED_BASETEN_KEY]"),
+    ("provider_prefixed_key", re.compile(r"\b(?:fc|wc|ak|as|sk-or-v1|ghp|gho|ghu|ghs|ghr|github_pat)[_-][A-Za-z0-9._-]{18,}\b"), "[REDACTED_PROVIDER_KEY]"),
+    ("aws_google_key", re.compile(r"\b(?:AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,})\b"), "[REDACTED_CLOUD_KEY]"),
+    ("jwt_or_v1_token", re.compile(r"\b(?:eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}|v1\.[A-Za-z0-9._-]{30,})\b"), "[REDACTED_JWT_TOKEN]"),
+    ("secret_line_dump", re.compile(r"(L\d+:\s*)(?=[A-Za-z0-9._-]{24,})(?=[A-Za-z0-9._-]*[0-9])(?=[A-Za-z0-9._-]*[A-Za-z])[A-Za-z0-9._-]{24,}"), r"\1[REDACTED_SECRET_LINE]"),
+    ("named_env_key", re.compile(r"(?i)((?:baseten|firecrawl|whitecircle|nebius|modal|vast|openrouter|hf|openai|anthropic|api)[_-]?(?:api[_-]?)?(?:key|token|secret)\s*[:=]\s*[\"']?)(?=[A-Za-z0-9._-]{16,})(?=[A-Za-z0-9._-]*[0-9])(?=[A-Za-z0-9._-]*[A-Za-z])[A-Za-z0-9._-]{16,}"), r"\1[REDACTED_API_KEY]"),
+    ("agy_planner_blob", re.compile(r'("agyPlanner"\s*:\s*\[)[^\]]*(\])'), r'\1"[REDACTED_PLANNER_STATE]"\2'),
     *((rule, pat, f"[REDACTED_{rule.upper()}]") for rule, pat in phs._FORBIDDEN_CONTENT_PATTERNS),
 )
 
