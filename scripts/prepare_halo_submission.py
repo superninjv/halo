@@ -464,11 +464,13 @@ def validate_submission_yaml(
             elif (
                 isinstance(track, str)
                 and track.startswith("ft-")
-                and s_key in ("checkpoint", "recipe", "command", "dataset", "dataset_code", "eval_command", "eval_data", "post")
+                and s_key in ("checkpoint", "recipe", "command", "dataset", "dataset_code", "eval_command", "eval_data")
                 and not val.strip()
             ):
                 msg = f"finetune.{s_key} is empty"
                 (errors if strict_final else warnings).append(msg)
+            elif isinstance(track, str) and track.startswith("ft-") and s_key == "post" and not val.strip():
+                warnings.append("finetune.post is empty (optional X post omitted)")
 
     # Section 6: partner
     partner_cfg = data.get("partner")

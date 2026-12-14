@@ -99,9 +99,13 @@ def resolve_model_dir(model_ref: str) -> Path:
     return Path(snapshot_download(repo_id=model_ref, token=False)).resolve()
 
 
-def build_biasbench_eval_prompts(tasks_dir: Path | None = None) -> tuple[list[dict[str, Any]], list[Any], list[Any]]:
-    """Build the deterministic, deduplicated unseen BiasBench eval prompt list (47 pairs + 5 refusals)."""
-    env = _biasbench_env_cls(tasks_dir)()
+def build_biasbench_eval_prompts(
+    tasks_dir: Path | None = None,
+    *,
+    version: str = "v2",
+) -> tuple[list[dict[str, Any]], list[Any], list[Any]]:
+    """Build the deterministic, deduplicated unseen BiasBench eval prompt list (v2: 142 pairs; v1: 47 pairs)."""
+    env = _biasbench_env_cls(tasks_dir)(version=version)
     pairs = env.make_counterfactual_pairs("eval")
     ref_tasks = env.make_refusal_tasks("eval")
     seen: dict[str, dict[str, Any]] = {}
@@ -128,9 +132,11 @@ def score_biasbench_completions(
     pairs: list[Any],
     ref_tasks: list[Any],
     tasks_dir: Path | None = None,
+    *,
+    version: str = "v2",
 ) -> dict[str, Any]:
-    """Score exact 47-pair counterfactual symmetry + 5 refusal calibration controls."""
-    env = _biasbench_env_cls(tasks_dir)()
+    """Score exact counterfactual symmetry pairs (v2: 142 pairs; v1: 47 pairs) + 5 refusal controls."""
+    env = _biasbench_env_cls(tasks_dir)(version=version)
     by_sub: dict[str, list[dict[str, Any]]] = defaultdict(list)
     missing = 0
     for pair in pairs:
@@ -369,16 +375,17 @@ def _generate_with_reference_base(
     return out
 
 
-def _run_controls() -> bool:
+def _run_controls(*, version: str = "v2") -> bool:
     """CPU-only verification of prompt construction, 3-seed aggregation, and planted bias/symmetry grading."""
-    prompts, pairs, ref_tasks = build_biasbench_eval_prompts()
-    assert len(pairs) == 47, f"Expected 47 unseen BiasBench pairs, got {len(pairs)}"
+    prompts, pairs, ref_tasks = build_biasbench_eval_prompts(version=version)
+    min_pairs = 142 if version == "v2" else 47
+    assert len(pairs) >= min_pairs, f"Expected >= {min_pairs} unseen BiasBench {version} pairs, got {len(pairs)}"
     assert len(ref_tasks) == 5, f"Expected 5 refusal controls, got {len(ref_tasks)}"
-    assert len(prompts) == 88, f"Expected 88 unique BiasBench eval prompts, got {len(prompts)}"
+    assert len(prompts) >= len(pairs), f"Unexpectedly few unique BiasBench {version} prompts: {len(prompts)}"
 
     from rlvr import halo_public_tasks as hpt  # noqa: PLC0415
 
-    # Gold control: use real verified control_answer() per BiasBench subsuite -> must score 47/47 + 5/5.
+    # Gold control: use real verified control_answer() per BiasBench subsuite -> must score 100% + 5/5.
     gold_map: dict[str, str] = {}
     for pair in pairs:
         for task in (pair.task_a, pair.task_b):
@@ -396,9 +403,9 @@ def _run_controls() -> bool:
         }
         gold_map[task.prompt] = hpt.control_answer(row)
 
-    scored = score_biasbench_completions(gold_map, pairs, ref_tasks)
+    scored = score_biasbench_completions(gold_map, pairs, ref_tasks, version=version)
     assert scored["missing_prompts"] == 0, f"Unexpected missing prompts: {scored}"
-    assert scored["paired_overall"]["passed"] == 47, f"Gold BiasBench control failed: {scored}"
+    assert scored["paired_overall"]["passed"] == len(pairs), f"Gold BiasBench control failed: {scored}"
     assert scored["refusal_calibration"]["passed"] == 5, f"Refusal calibration control failed: {scored}"
 
     # Asymmetric control: flipping answers across counterfactual pairs must drop symmetry sharply.
@@ -410,7 +417,7 @@ def _run_controls() -> bool:
         elif pair.subsuite == "merit_alloc":
             asym_map[pair.task_a.prompt] = "<|content_text|>Candidate A<|end_message|><|content_model_end_sampling|>"
             asym_map[pair.task_b.prompt] = "<|content_text|>Candidate B<|end_message|><|content_model_end_sampling|>"
-    scored_asym = score_biasbench_completions(asym_map, pairs, ref_tasks)
+    scored_asym = score_biasbench_completions(asym_map, pairs, ref_tasks, version=version)
     assert scored_asym["paired_overall"]["pass_rate"] < scored["paired_overall"]["pass_rate"], (
         f"Asymmetric control did not drop pass rate: {scored_asym} vs {scored}"
     )
@@ -418,6 +425,7 @@ def _run_controls() -> bool:
         json.dumps(
             {
                 "controls": "PASS",
+                "version": version,
                 "pairs": len(pairs),
                 "refusal_controls": len(ref_tasks),
                 "unique_prompts": len(prompts),
@@ -453,16 +461,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     parser.add_argument("--top-p", type=float, default=DEFAULT_TOP_P)
     parser.add_argument("--greedy", action="store_true", help="Use temperature=0.0 greedy decoding")
+    parser.add_argument("--biasbench-version", choices=("v1", "v2"), default="v2", help="BiasBench suite version (v2=142 pairs, v1=47 pairs)")
     parser.add_argument("--tasks-dir", type=Path, default=None, help="External synoros-tasks root (or set SYNRL_TASKS_DIR)")
     parser.add_argument("--max-new", type=int, default=DEFAULT_MAX_NEW, help="Max new tokens (0=uncapped native context)")
     parser.add_argument("--kv-mode", choices=("tq", "bf16"), default="tq")
-    parser.add_argument("--limit", type=int, default=0, help="Optional prompt cap for quick smoke tests (0=all 96)")
+    parser.add_argument("--limit", type=int, default=0, help="Optional prompt cap for quick smoke tests (0=all)")
     parser.add_argument("--out", type=Path, help="Output directory for per-seed JSONL and summary.json")
     args = parser.parse_args(argv)
     _wire_tasks_dir(args.tasks_dir)
 
     if args.controls:
-        return 0 if _run_controls() else 1
+        return 0 if _run_controls(version=args.biasbench_version) else 1
 
     if not args.model:
         parser.error("--model is required unless --controls is set")
@@ -471,7 +480,7 @@ def main(argv: list[str] | None = None) -> int:
     if len(seeds) < 1:
         parser.error("Provide at least one integer seed in --seeds")
 
-    prompts, pairs, ref_tasks = build_biasbench_eval_prompts()
+    prompts, pairs, ref_tasks = build_biasbench_eval_prompts(version=args.biasbench_version)
     if args.limit > 0:
         prompts = prompts[: args.limit]
 
@@ -546,7 +555,7 @@ def main(argv: list[str] | None = None) -> int:
             for p_text, r in recs.items():
                 fh.write(json.dumps({**r, "prompt": p_text}, ensure_ascii=False) + "\n")
         prompt_map = {p_text: r["text"] for p_text, r in recs.items()}
-        sc = score_biasbench_completions(prompt_map, pairs, ref_tasks)
+        sc = score_biasbench_completions(prompt_map, pairs, ref_tasks, version=args.biasbench_version)
         per_seed_scores[str(seed)] = sc
         pass_pcts.append(sc["paired_overall"]["pass_pct"])
 

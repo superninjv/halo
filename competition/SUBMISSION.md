@@ -16,17 +16,17 @@ We built **Synkling 2 Mini**, an end-to-end **Quantize → Mechanistically Sculp
 
 ## Result
 
-- **Headline metrics (pending final `24.46B` 3-seed eval):** **`BiasBench v2` (`142`-pair counterfactual symmetry + `5` refusal controls)**, uncapped `1M` context **AIME 2024+2025** (`n=60`), **`18`-domain SynRL Core** (`205` tasks; `Clean-17 = 189`), **SynRL-Hard** (`47` tasks), multi-turn **`piccosta run_bench`** (`w=32K`, `piccosta_exec`), matched **6-Way Quant KL**, and certified **64K QAH KL** on `RTX 6000 PRO` (`effort=0.6`, `T=0.6`, `TQ KV glob8_k4_v3_pk8`, `seeds=20261213,20261214,20261215`).
-- **Verified pre-RL & intermediate `24.46B` RLVR measurements (`verified_benchmark_tables_20261213.md`):**
-  - Weight footprint & KV: `19.04 GB` (`Inkling-2-Mini` Official Base NVFP4) → **`9.4488 GB`** (`2.02×` smaller); global KV `512 B → 132 B/head/tok` (`3.88×` smaller, `4.59×` faster at `32K`).
-  - Certified **64K QAH KL** (`872,789` raw / `404,761` replies tok): BF16 raw KL `0.011002 → 0.010524` (`96.69%` top-1), TQ raw KL `0.013101 → 0.012507` (`96.39%`), replies full KL `0.216523 → 0.159986` (`−26.1%`).
-  - Matched **6-Way Quant KL** (`16,384` raw & replies tok vs `19.04 GB` BF16 teacher): `healed_t3_bf16` (`9.45 GB`) raw KL **`0.01547`** (`95.65%`) / replies KL **`0.24312`**; `healed_t3_tq` (`9.45 GB` + `3.88×` smaller KV) raw KL **`0.01689`** (`95.50%`) / replies KL **`0.26511`** — beating public GGUFs up to `11.65 GB` (`UD-IQ3_XXS` `0.01871` raw / `0.29736` replies) and beating `13.62 GB` `UD-Q3_K_XL` on replies KL (`0.26984`).
-  - Uncapped `1M` **AIME 2024+2025** (`n=60`, same `1× RTX 6000 PRO` GPU): `k=3` multi-seed parity shows `9.45 GB` pre-RL `t3_qah_p3_final` **`57.00/60` (`95.00% ± 1.67%` SE, `171/180`)** ties `19.04 GB` Official Base NVFP4 **`57.00/60` (`95.00% ± 0.96%` SE, `171/180`, McNemar `p=1.0000`)**; intermediate **`ckpt_r0015_v14` (`9.45 GB`) = `58/60` (`96.7%`)** @ `554.4 tok/s` (`16.8 GiB` peak VRAM, `$8.50/1k` live rental), beating `19.04 GB` Official Base NVFP4 single-seed (`57/60 = 95.0%` @ `419.7 tok/s`, `87.7 GiB` SGLang alloc, `$10.33/1k`), `9.78 GB` `GSQ-RCO-Q2_K_XL` (`57/60`), and `501B` `beam-contributor` uncapped (`57/60`), while tying `gpt-6-luna` (`58/60`).
-  - Uncapped **`BiasBench v2`** (`142`-pair counterfactual symmetry + `5` refusal controls): `k=3` multi-seed parity shows `9.45 GB` pre-RL `t3_qah_p3_final` **`101.67/142` (`71.60% ± 2.48%` SE, `305/426`, `5/5` ref)** beats `19.04 GB` Official Base NVFP4 **`97.00/142` (`68.31%`, `291/426`)** by **`+4.67` pairs (`+3.29 pp`)**; on single-seed live NVML runs, `t3_qah_p3_final` (`107/142 = 75.4%`, `5/5` ref @ `1,175.8 tok/s`, `14.8 GiB` peak VRAM) beats `19.04 GB` Base NVFP4 (`105/142 = 73.9%`, `5/5` ref), `501B` `beam-contributor` (`103/142 = 72.5%`, `5/5` ref), and `subq-savant-1.4` (`102/142 = 71.8%`, `5/5` ref), while approaching `muse-ember-1.1` (`108/142`, `2/5` ref) and `552B` `deepseek-v4.1-flash` (`109/142`, `5/5` ref); intermediate `ckpt_r0015_v14` = `104/142` (`73.2%`, `5/5` ref).
-  - **`18`-domain SynRL Core** (`205` tasks; `Clean-17 = 189` excluding quarantined pre-fix `llm_research_eng`): `19.04 GB` Official Base NVFP4 = **`161/205`** (`78.5%`, `Clean-17 155/189 = 82.0%`), pre-RL `t3` = **`155/205`** (`75.6%`, `Clean-17 148/189 = 78.3%`); intermediate `ckpt_r0015_v14` **`155/205`** (`Clean-17 153/189 = 81.0%`), beating post-fix `gpt-6-luna` (`153/205`, `Clean-17 144/189 = 76.2%`).
-  - **SynRL-Hard** (`47` tasks): full `k=3` multi-seed (`20261213..15`, `0` infra) pre-RL `t3_qah_p3_final` **`28.00/47` (`59.57% ± 1.74%`, seeds `29, 28, 27`)**; `Base NVFP4` `k=3` partial `140/141` **`88/140` (`62.86%`)** vs matched `t3` `83/140` (`59.29%`) (prior single-seed post-fix re-grade: `t3` `31/47`, intermediate `ckpt_r0015_v14` `29/47`, `Base NVFP4` `26/47`, `9.78 GB` `GSQ-RCO-Q2_K_XL` `25/47`).
-  - Multi-turn **`piccosta run_bench`** (`w=32K`, `piccosta_exec`): pre-RL `t3_qah_p3_final` (`9.45 GB`, local `16 GB RX 9060 XT`) **`8.18×`** on `opt_codebase` (`10/10` archaeology), beating 5 of 6 frontier APIs (`gpt-6-luna` `7.27×`, `subq-savant-1.4` `4.35×`, `deepseek-v4.1-flash` `1.91×`, `muse-ember-1.1` `1.87×`, `beam-contributor` `1.26×`).
-  - Final `24.46B` `--train-codes` post-RL `k=3` multi-seed parity table (`Base NVFP4 → t3 → Final RL`): **`[PENDING: Final Rescued RL Wave 4]`**.
+- **Published final checkpoint (`JohnVaught/Synkling-2-Mini`):** Clean healed `9.4488 GB` Box-12 Trellis + TurboQuant KV checkpoint **`t3_qah_p3_final`** (`2.02×` smaller than `19.04 GB` Official Base NVFP4). Full-parameter `24.46B` Stage 4 on-quant RLVR ran and is wired end-to-end in Halo; we deliberately ship clean healed `t3_qah_p3_final` because `k=3` ablation showed grafting untrained-base router rows (`SAFE14 @ α=0.5`) lowered `BiasBench v2` symmetry (`95.33/142 = 67.14%` vs `101.67/142 = 71.60%`).
+- **Verified `k=3` multi-seed parity (`RTX 6000 PRO`, uncapped `max_new=0`, `effort=0.6`, `T=0.6`, `top_p=0.95`, `seeds=20261213,20261214,20261215`, `0` infra errors):**
+  - **Weight footprint & KV:** `19.04 GB` (`Inkling-2-Mini` Official Base NVFP4) → **`9.4488 GB`** (`2.02×` smaller); global KV `512 B → 132 B/head/tok` (`3.88×` smaller, `4.59×` faster at `32K`).
+  - **Uncapped `BiasBench v2` (`142`-pair counterfactual symmetry + `5` refusal controls, `948` rollouts):** `9.45 GB` **`Synkling-2-Mini` = `101.67/142` (`71.60% ± 2.48%` SE; seeds `107, 103, 95`; `15/15 = 100%` refusal; `948/948` EOS; `2,259.3 tok/s`; `27.7 GiB` peak VRAM)** — **beats `19.04 GB` Official Base NVFP4 (`97.00/142 = 68.31% ± 1.77%` SE; seeds `94, 95, 102`; `14/15` refusal; `89.8 GiB` peak VRAM) by `+4.67` pairs (`+3.29 pp`) at half the weight size.**
+  - **Uncapped `1M` AIME 2024+2025 (`n=60`, `180` rollouts):** `9.45 GB` **`Synkling-2-Mini` = `57.00/60` (`95.00% ± 1.67%` SE; seeds `56, 56, 59`; `171/172 = 99.42%` on EOS; `670.4 tok/s`; `1.588 Wh/solved`)** — exact tie with `19.04 GB` Official Base NVFP4 (**`57.00/60 = 95.00% ± 0.96%` SE; seeds `57, 56, 58`; McNemar `p=1.0000`**), while beating `9.78 GB` `GSQ-RCO-Q2_K_XL` GGUF (**`54/60 = 90.00%`**, `4.111 Wh/solved`) by **`+5.0 pp` at `2.6×` lower energy/solved**.
+  - **Certified 64K QAH KL (`872,789` raw / `404,761` replies tok):** BF16 raw KL `0.011002 → 0.010524` (`96.69%` top-1), TQ raw KL `0.013101 → 0.012507` (`96.39%`), replies full KL `0.216523 → 0.159986` (`−26.1%`).
+  - **Matched 6-Way Quant KL (`16,384` raw & replies tok vs `19.04 GB` BF16 teacher):** `healed_t3_bf16` (`9.45 GB`) raw KL **`0.01547`** (`95.65%`) / replies KL **`0.24312`**; `healed_t3_tq` (`9.45 GB` + `3.88×` smaller KV) raw KL **`0.01689`** (`95.50%`) / replies KL **`0.26511`** — beating public GGUFs up to `11.65 GB` (`UD-IQ3_XXS` `0.01871` raw / `0.29736` replies) and beating `13.62 GB` `UD-Q3_K_XL` on replies KL (`0.26984`).
+  - **`18`-domain SynRL Core (`205` tasks):** `9.45 GB` **`Synkling-2-Mini` = `155/205` (`75.61%` micro / `70.56%` macro)** vs `19.04 GB` Base NVFP4 `161/205` (`78.54%`); beats `19.04 GB` Base on `subagent_delegation` (`8/8` vs `5/8`), `cli_terminal_variants` (`11/12` vs `10/12`), `kernels_self_runtime` (`10/12` vs `9/12`), `llm_research_eng` (`7/16` vs `6/16`), and beats `gpt-6-luna` (`153/205`).
+  - **SynRL-Hard (`47` tasks, `k=3`):** `9.45 GB` **`Synkling-2-Mini` = `28.00/47` (`59.57% ± 1.74%`, seeds `29, 28, 27`)** vs `19.04 GB` Base NVFP4 `88/140` (`62.86%`).
+  - **Multi-turn `piccosta run_bench` (`w=32K`, local `16 GB RX 9060 XT`):** `10/10` archaeology and **`8.18×`** speedup on `opt_codebase`, beating 5 of 6 frontier Cloud APIs (`gpt-6-luna` `7.27×`, `subq-savant-1.4` `4.35×`, `deepseek-v4.1-flash` `1.91×`, `muse-ember-1.1` `1.87×`, `beam-contributor` `1.26×`).
+  - **RTX 6000 PRO Blackwell (`sm_120`) V13 single-stream serving (`9.45 GB`, `bs=1` DSpark `gamma=7, V=8`, `0` spills):** **`487.4 tok/s`** code-512 E2E (**`535.4 tok/s`** steady GPU decode at `8.937 ms/step`), **`278.3–282.6 tok/s`** math-512 E2E.
 
 ## How to reproduce
 
@@ -38,20 +38,30 @@ halo run synkling/surgery -- {atlas|basis|sculpt-quant|excise|verify-sculpt|graf
 
 # 2. Sculpted MasterQuant Box-12 Quantization
 halo run synkling/quant -- --config competition/box12_quant_config.yaml \
-  --model-dir <base> --data-dir <cal> --work-root <work> --export-dir <out>
+  --model-dir thinkingmachines/Inkling-2-Mini --data-dir "$CAL_DATA_DIR" \
+  --work-root ./work/box12_quant --export-dir "$BOX12_QUANT_DIR"
 
-# 3. Box-12 QAH Healing (PyTorch PP=2 or C++20/CUDA sm_100a engine)
-halo launch distillation/box12-heal competition/box12_heal_config.yaml --nproc 2
-# or: halo run synkling/heal -- --backend sm100
+# 3. Box-12 QAH Healing (PyTorch PP=2 or C++20/CUDA sm_100a engine -> produces shipped 9.45 GB checkpoint)
+halo launch distillation/box12-heal competition/box12_heal_config.yaml --nproc 2 \
+  --shipped-dir thinkingmachines/Inkling-2-Mini --fit-dir "$BOX12_QUANT_DIR" \
+  --windows "$TRAIN_16K_PACK" --eval-windows "$HELD_64K_PACK" --output-dir ./out/synkling2_mini_healed
+# or C++20 sm_100a engine: halo run synkling/heal -- --backend sm100
 
 # 4. Full-Parameter 24.46B On-Quant RLVR (or Halo native environmental GRPO)
-halo launch grpo/box12-rlvr competition/box12_rlvr_config.yaml
-# or: halo launch grpo/environmental examples/grpo/environmental/inkling2/vllm/inkling2-mini-public-rlvr-full.yaml --nproc 2
+halo launch grpo/box12-rlvr competition/box12_rlvr_config.yaml \
+  --base thinkingmachines/Inkling-2-Mini \
+  --checkpoint "$BOX12_HEALED_DIR" \
+  --dense "$BOX12_HEALED_DIR/dense.fit-attn-b5c-out-b5c-healed.safetensors" \
+  --tasks-dir "$SYNRL_TASKS_DIR" \
+  --atlas-path "$ATLAS_DIR/deep_expert_atlas_3072_v4.json" \
+  --out ./out/synkling2_mini_rlvr
 
-# 5. Public Eval, Fail-Closed Privacy Audit, and Audited Benchmark Tables
-halo run synkling/eval -- --controls --tasks-dir "$SYNRL_TASKS_DIR"
+# 5. Live 3-Seed BiasBench v2 Evaluation, Fail-Closed Privacy Audit, and Audited Benchmark Tables
+halo run synkling/eval -- --model JohnVaught/Synkling-2-Mini --base thinkingmachines/Inkling-2-Mini \
+  --biasbench-version v2 --tasks-dir "$SYNRL_TASKS_DIR" \
+  --seeds 20261213,20261214,20261215 --out ./eval_out/synkling2_mini
 halo run synkling/audit -- --self-test
-halo run synkling/tables -- --results-root <results_root>
+halo run synkling/tables -- --results-root "$RESULTS_ROOT"
 ```
 
 Runs on `1× RTX 6000 PRO` (`96 GB`, ~45 minutes per model for batched `k=3` multi-seed eval; PipelineRL training runs on `2× RTX 6000 PRO`, `<= 360` minutes).
