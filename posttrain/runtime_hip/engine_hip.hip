@@ -3837,10 +3837,15 @@ static std::vector<int> parse_csv_ints(const std::string &s) {
 }
 
 int main(int argc, char **argv) {
-  fs::path base_path = "/mnt/nvme-corpus/models/Inkling-2-Mini/model-00001-of-00001.safetensors";
-  fs::path fit_dir = "/mnt/nvme-corpus/inkling-runtime/cut-cache/bw-fits";
-  fs::path table_dir = "/mnt/nvme-corpus/inkling-runtime/cut-cache";
-  fs::path dense_path = "/mnt/nvme-corpus/inkling-runtime/cut-cache/dense.fit-attn-b6-out-b6.safetensors";
+  auto env_or = [](const char *key, const char *fallback) -> std::string {
+    const char *v = std::getenv(key);
+    return (v && v[0] != '\0') ? std::string(v) : std::string(fallback);
+  };
+  const fs::path cut_cache_dir = env_or("INKLING_CUT_CACHE_DIR", "./cut-cache");
+  fs::path base_path = env_or("INKLING_BASE_SAFETENSORS", "./Inkling-2-Mini/model-00001-of-00001.safetensors");
+  fs::path fit_dir = env_or("INKLING_FIT_DIR", (cut_cache_dir / "bw-fits").c_str());
+  fs::path table_dir = env_or("INKLING_TABLE_DIR", cut_cache_dir.c_str());
+  fs::path dense_path = env_or("INKLING_DENSE_SAFETENSORS", (cut_cache_dir / "dense.fit-attn-b6-out-b6.safetensors").c_str());
   std::string fit_tag = "v945-bw-kkt";
   KvDtype kv_dt = KvDtype::Q8;
   int vram_reserve_mb = 1536;

@@ -6,20 +6,37 @@ import copy
 import inspect
 import json
 import os
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-import torch
-import torch.nn.functional as F
-from heal import standalone_model as model
-from heal.box12_actor_sync import sync_stage_to_sglang_trellis
-from heal.distill import capped_log_probs
-from rlvr import halo_public_tasks as tasks
-from safetensors.torch import load_file
-from torch import nn
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+for _extra in (_REPO_ROOT, _REPO_ROOT / "posttrain", _REPO_ROOT / "posttrain" / "trellis"):
+    _s = str(_extra)
+    if _s not in sys.path:
+        sys.path.insert(0, _s)
 
-from posttrain.rootless_bwrap_sandbox import RootlessBwrapSandbox
-from scripts import run_box12_halo_rlvr as run
+import pytest  # noqa: E402
+import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+from heal import standalone_model as model  # noqa: E402
+from heal.box12_actor_sync import sync_stage_to_sglang_trellis  # noqa: E402
+from heal.distill import capped_log_probs  # noqa: E402
+from safetensors.torch import load_file  # noqa: E402
+from torch import nn  # noqa: E402
+
+from posttrain.rootless_bwrap_sandbox import RootlessBwrapSandbox  # noqa: E402
+from scripts import run_box12_halo_rlvr as run  # noqa: E402
+
+_TASKS_DIR = os.environ.get("SYNRL_TASKS_DIR")
+if _TASKS_DIR:
+    _td = Path(_TASKS_DIR).expanduser().resolve()
+    for _cand in (_td / "envs", _td.parent / "envs"):
+        if _cand.is_dir() and str(_cand) not in sys.path:
+            sys.path.insert(0, str(_cand))
+            break
+
+tasks = pytest.importorskip("rlvr.halo_public_tasks")
 
 
 def _router_fixture():
@@ -88,7 +105,7 @@ def _stage():
         layer.gate_weight = nn.Parameter(torch.full((128, 2304), 0.12345))
         layer.gate_bias = nn.Parameter(torch.full((128,), 0.031))
         for p in (layer.gate_weight, layer.gate_bias):
-            model.apply_router_mask(p, i, run.DEFAULT_LOCKS)
+            model.apply_router_mask(p, i, ((9, 104), (10, 32), (10, 70)))
         stage.layers[str(i)] = layer
     return stage
 

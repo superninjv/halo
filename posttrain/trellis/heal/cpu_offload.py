@@ -38,6 +38,81 @@ if TYPE_CHECKING:
 
 _CPU_LIB_LOCK = threading.Lock()
 _CPU_LIB: ctypes.CDLL | None = None
+_CPU_COMPILE_FLAGS = (
+    "-O3",
+    "-march=native",
+    "-fno-math-errno",
+    "-fno-trapping-math",
+    "-fopenmp",
+    "-shared",
+    "-fPIC",
+    "-std=c++17",
+)
+
+
+def _parse_cpu_list(spec: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in spec.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            cpus.update(range(int(lo_s), int(hi_s) + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def _detect_numa_node_count() -> int:
+    try:
+        spec = Path("/sys/devices/system/node/online").read_text(encoding="utf-8")
+        return max(1, len(_parse_cpu_list(spec)))
+    except OSError:
+        return 1
+
+
+def _effective_cgroup_cpus() -> set[int]:
+    for p in (
+        Path("/sys/fs/cgroup/cpuset.cpus.effective"),
+        Path("/sys/fs/cgroup/cpuset/cpuset.cpus"),
+        Path("/sys/devices/system/cpu/online"),
+    ):
+        try:
+            text = p.read_text(encoding="utf-8").strip()
+            if text:
+                parsed = _parse_cpu_list(text)
+                if parsed:
+                    return parsed
+        except OSError:
+            continue
+    return set(range(os.cpu_count() or 1))
+
+
+try:
+    _INITIAL_AFFINITY: set[int] | None = set(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+except OSError:
+    _INITIAL_AFFINITY = None
+
+
+def _ensure_thread_affinity(n_omp: int) -> None:
+    """Restore broad CPU affinity if an OpenMP/transformers import pinned this thread to 1 core."""
+    if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity") or n_omp <= 2:
+        return
+    try:
+        cur = os.sched_getaffinity(0)
+    except OSError:
+        return
+    # Single physical core with 2 SMT siblings shows up as len(cur) <= 2; restore full allowed set
+    # so OpenMP threads don't pile onto core 0 (20x-80x slowdown!).
+    if len(cur) >= min(n_omp, os.cpu_count() or n_omp):
+        return
+    target = _INITIAL_AFFINITY if (_INITIAL_AFFINITY and len(_INITIAL_AFFINITY) >= min(n_omp, os.cpu_count() or n_omp)) else _effective_cgroup_cpus()
+    if len(target) > len(cur):
+        try:
+            os.sched_setaffinity(0, target)
+        except OSError:
+            pass
 
 
 def _load_cpu_adamw_lib() -> ctypes.CDLL:
@@ -49,7 +124,8 @@ def _load_cpu_adamw_lib() -> ctypes.CDLL:
         if _CPU_LIB is not None:
             return _CPU_LIB
         src = Path(__file__).with_name("cpu_adamw.cpp")
-        h = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+        flags_tag = (" ".join(_CPU_COMPILE_FLAGS)).encode("utf-8")
+        h = hashlib.sha256(src.read_bytes() + b"\n" + flags_tag).hexdigest()[:12]
         cache_dir = Path(os.environ.get("INKLING_CPU_CACHE_DIR", Path.home() / ".cache" / "inkling_heal"))
         cache_dir.mkdir(parents=True, exist_ok=True)
         so_path = cache_dir / f"libcpu_adamw_{h}.so"
@@ -57,12 +133,7 @@ def _load_cpu_adamw_lib() -> ctypes.CDLL:
             tmp_so = cache_dir / f".libcpu_adamw_{h}_{os.getpid()}.so"
             cmd = [
                 os.environ.get("CXX", "g++"),
-                "-O3",
-                "-march=native",
-                "-fopenmp",
-                "-shared",
-                "-fPIC",
-                "-std=c++17",
+                *_CPU_COMPILE_FLAGS,
                 str(src),
                 "-o",
                 str(tmp_so),
@@ -71,10 +142,13 @@ def _load_cpu_adamw_lib() -> ctypes.CDLL:
             if res.returncode != 0:
                 raise RuntimeError(f"Failed to compile {src}: {res.stderr}")
             os.replace(tmp_so, so_path)
-        # Pin OpenMP threads tightly to physical cores on the local NUMA socket BEFORE dlopen(libgomp)
-        # (prevents 29.8s cross-socket QPI/UPI thrashing measured on 256-vCPU dual-socket hosts!).
-        os.environ.setdefault("OMP_PROC_BIND", "close")
-        os.environ.setdefault("OMP_PLACES", "cores")
+        # Only set OMP_PROC_BIND on multi-NUMA high-core hosts (>=2 NUMA nodes & >=96 vCPUs):
+        # on single-socket machines it gives zero benefit and causes later `import transformers`
+        # or OpenMP init to pin the main thread to core 0, trapping async worker threads on 1 core!
+        ncpu = os.cpu_count() or 8
+        if _detect_numa_node_count() >= 2 and ncpu >= 96:
+            os.environ.setdefault("OMP_PROC_BIND", "close")
+            os.environ.setdefault("OMP_PLACES", "cores")
         lib = ctypes.CDLL(str(so_path))
 
         lib.cpu_bf16_accum_and_sq_norm.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int]
@@ -149,18 +223,70 @@ def _load_cpu_adamw_lib() -> ctypes.CDLL:
         ]
         lib.cpu_adamw_step_fp32.restype = ctypes.c_float
 
+        lib.cpu_adamw_step_int16_per_expert.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_int,
+        ]
+        lib.cpu_adamw_step_int16_per_expert.restype = ctypes.c_float
+
+        lib.cpu_adamw_step_fp32_per_expert.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_int,
+        ]
+        lib.cpu_adamw_step_fp32_per_expert.restype = ctypes.c_float
+
         lib.cpu_set_num_threads.argtypes = [ctypes.c_int]
         lib.cpu_set_num_threads.restype = None
-        # `torchrun` defaults `OMP_NUM_THREADS=1`, which stalls 48-core OpenMP AdamW for ~60s/step!
-        # Only `dp_rank==0` (2 ranks total on PP=2) runs OpenMP CPU AdamW, so give it half the cores (capped 48).
+        lib.cpu_get_num_threads.argtypes = []
+        lib.cpu_get_num_threads.restype = ctypes.c_int
+        # `torchrun` / `halo/__init__.py` sets `torch.set_num_threads(1)`, which stalls 48-core OpenMP
+        # AdamW for >100s/step if OpenMP falls back to PyTorch's thread count! Store our own thread
+        # budget inside `libcpu_adamw` (`num_threads(...)` on every pragma) and guard CPU affinity.
         env_thr = os.environ.get("HEAL_CPU_ADAMW_THREADS", "").strip()
         if env_thr.isdigit() and int(env_thr) > 0:
             n_omp = int(env_thr)
         else:
-            ncpu = os.cpu_count() or 8
             # Cap at 32 physical-core threads on high-core dual-socket hosts (>=96 vCPUs) to stay
             # inside one NUMA socket per DP0 stage rank.
             n_omp = min(32, max(4, ncpu // 4)) if ncpu >= 96 else min(32, max(4, ncpu // 2))
+        _ensure_thread_affinity(n_omp)
         lib.cpu_set_num_threads(n_omp)
         lib._configured_omp_threads = n_omp  # type: ignore[attr-defined]
 
@@ -837,6 +963,10 @@ class AsyncHostTrellisOptimizer:
         import time
 
         self.wait_step()
+        n_omp = int(getattr(self.lib, "_configured_omp_threads", 0) or 0)
+        if n_omp > 0:
+            _ensure_thread_affinity(n_omp)
+            self.lib.cpu_set_num_threads(n_omp)
         dist_on = dist.is_available() and dist.is_initialized()
         dp_gpu_ws = dist.get_world_size(self.dp_gpu_group) if (dist_on and self.dp_gpu_group is not None) else 1
         dp_cpu_ws = dist.get_world_size(self.dp_cpu_group) if (dist_on and self.dp_cpu_group is not None) else 1
@@ -1074,6 +1204,10 @@ class AsyncHostTrellisOptimizer:
             self._flushed_step_sq = None
             return sq_cached
         self.wait_step()
+        n_omp = int(getattr(self.lib, "_configured_omp_threads", 0) or 0)
+        if n_omp > 0:
+            _ensure_thread_affinity(n_omp)
+            self.lib.cpu_set_num_threads(n_omp)
         t0 = time.perf_counter()
         total_sq = 0.0
         dist_on = dist.is_available() and dist.is_initialized()
@@ -1294,20 +1428,24 @@ class AsyncHostTrellisOptimizer:
         grad_scale: float,
         flat_tables_cpu: dict[int, torch.Tensor],
         z_slices_cpu: dict[int, torch.Tensor],
+        mask_snapshots: dict[int, tuple[list[bool] | None, list[float] | None]] | None = None,
     ) -> None:
         import time
 
         t0 = time.perf_counter()
         try:
-            # GNU libgomp stores `nthreads-var` per-pthread, so set it inside this async worker thread!
             n_omp = int(getattr(self.lib, "_configured_omp_threads", 0) or 0)
             if n_omp > 0:
+                _ensure_thread_affinity(n_omp)
                 self.lib.cpu_set_num_threads(n_omp)
             for idx, (bucket, st, base_lr) in enumerate(self.entries):
                 if not st.enabled or not st.has_host_grad:
                     continue
-                mask = st.active_expert_mask
-                lr_scales = st.expert_lr_scales
+                if mask_snapshots is not None and idx in mask_snapshots:
+                    mask, lr_scales = mask_snapshots[idx]
+                else:
+                    mask = st.active_expert_mask
+                    lr_scales = st.expert_lr_scales
                 if mask is not None and not any(mask):
                     st.has_host_grad = False
                     continue
@@ -1331,109 +1469,92 @@ class AsyncHostTrellisOptimizer:
                     st.dirty_experts = [False] * st.e_b
                 if len(st.nonzero_residual_experts) != st.e_b:
                     st.nonzero_residual_experts = [st.max_abs_delta_u > 0.0] * st.e_b
+                active_ids: list[int] = []
+                active_steps: list[float] = []
+                active_inv_bc2: list[float] = []
                 for ei, keep in enumerate(active_flags):
                     if keep:
                         st.expert_step_counts[ei] += 1
                         st.dirty_experts[ei] = True
-                st.step_count = max(st.expert_step_counts) if st.expert_step_counts else st.step_count
-
-                # Group contiguous active experts sharing the same (step_count, lr_rate) into runs.
-                runs: list[tuple[int, int, int, float]] = []
-                r0: int | None = None
-                r_step: int | None = None
-                r_rate: float | None = None
-                for ei, keep in enumerate(active_flags):
-                    if keep:
                         sc = st.expert_step_counts[ei]
-                        rt = eff_rates[ei]
-                        if r0 is None:
-                            r0 = ei
-                            r_step = sc
-                            r_rate = rt
-                        elif sc != r_step or rt != r_rate:
-                            assert r_step is not None and r_rate is not None
-                            runs.append((r0, ei, r_step, r_rate))
-                            r0 = ei
-                            r_step = sc
-                            r_rate = rt
-                    elif r0 is not None:
-                        assert r_step is not None and r_rate is not None
-                        runs.append((r0, ei, r_step, r_rate))
-                        r0 = None
-                        r_step = None
-                        r_rate = None
-                if r0 is not None:
-                    assert r_step is not None and r_rate is not None
-                    runs.append((r0, st.e_b, r_step, r_rate))
+                        bc1 = 1.0 - (st.beta1 ** sc)
+                        bc2 = 1.0 - (st.beta2 ** sc)
+                        active_ids.append(ei)
+                        active_steps.append(float(base_lr) * float(lr_scale) * float(eff_rates[ei]) / bc1)
+                        active_inv_bc2.append(1.0 / math.sqrt(bc2))
+                st.step_count = max(st.expert_step_counts) if st.expert_step_counts else st.step_count
 
                 need_mask = 1 if st.max_abs_delta_u > 0.5 else 0
                 ft = flat_tables_cpu[bucket.bits]
                 clip_max = float(ft.abs().max().item()) + 0.5
-
                 blocks_per_expert = st.rows * (st.columns // st.block_size)
-                new_max = st.max_abs_delta_u if (not all(active_flags)) else 0.0
+                elems_per_expert = st.rows * st.columns
                 z_full = z_slices_cpu[idx] if need_mask else None
+                z_ptr = z_full.data_ptr() if z_full is not None else 0
 
-                for e0, e1, step_c, r_mult in runs:
-                    bc1 = 1.0 - (st.beta1 ** step_c)
-                    bc2 = 1.0 - (st.beta2 ** step_c)
-                    step_size = float(base_lr) * float(lr_scale) * float(r_mult) / bc1
-                    inv_sqrt_bc2 = 1.0 / math.sqrt(bc2)
-                    z_ptr = z_full[e0:e1].data_ptr() if z_full is not None else 0
-                    if st.precision == "fp32":
-                        assert st.delta_u_f32 is not None and st.m_f32 is not None and st.v_f32 is not None
-                        run_max = self.lib.cpu_adamw_step_fp32(
-                            st.delta_u_f32[e0:e1].data_ptr(),
-                            st.m_f32[e0:e1].data_ptr(),
-                            st.v_f32[e0:e1].data_ptr(),
-                            st.host_grad_accum[e0:e1].data_ptr(),
-                            z_ptr,
-                            ft.data_ptr(),
-                            st.host_grad_accum[e0:e1].numel(),
-                            float(step_size),
-                            float(inv_sqrt_bc2),
-                            float(st.beta1),
-                            float(st.beta2),
-                            float(st.eps),
-                            float(grad_scale),
-                            float(clip_max),
-                            float(DELTA_U_MAX),
-                            need_mask,
-                        )
-                    else:
-                        assert (
-                            st.delta_u_i16 is not None
-                            and st.m_q is not None
-                            and st.m_s is not None
-                            and st.sv_q is not None
-                            and st.sv_s is not None
-                        )
-                        run_max = self.lib.cpu_adamw_step_int16(
-                            st.delta_u_i16[e0:e1].data_ptr(),
-                            st.m_q[e0:e1].data_ptr(),
-                            st.m_s[e0:e1].data_ptr(),
-                            st.sv_q[e0:e1].data_ptr(),
-                            st.sv_s[e0:e1].data_ptr(),
-                            st.host_grad_accum[e0:e1].data_ptr(),
-                            z_ptr,
-                            ft.data_ptr(),
-                            int((e1 - e0) * blocks_per_expert),
-                            int(st.block_size),
-                            float(step_size),
-                            float(inv_sqrt_bc2),
-                            float(st.beta1),
-                            float(st.beta2),
-                            float(st.eps),
-                            float(grad_scale),
-                            float(clip_max),
-                            float(DELTA_U_MAX),
-                            need_mask,
-                        )
-                    if float(run_max) > 0.0:
-                        for ei in range(e0, e1):
-                            st.nonzero_residual_experts[ei] = True
-                    if float(run_max) > new_max:
-                        new_max = float(run_max)
+                act_e_t = torch.tensor(active_ids, dtype=torch.int32)
+                act_ss_t = torch.tensor(active_steps, dtype=torch.float32)
+                act_bc2_t = torch.tensor(active_inv_bc2, dtype=torch.float32)
+                nz_t = torch.tensor(
+                    [1 if f else 0 for f in st.nonzero_residual_experts], dtype=torch.uint8
+                )
+                if st.precision == "fp32":
+                    assert st.delta_u_f32 is not None and st.m_f32 is not None and st.v_f32 is not None
+                    run_max = self.lib.cpu_adamw_step_fp32_per_expert(
+                        st.delta_u_f32.data_ptr(),
+                        st.m_f32.data_ptr(),
+                        st.v_f32.data_ptr(),
+                        st.host_grad_accum.data_ptr(),
+                        z_ptr,
+                        ft.data_ptr(),
+                        act_e_t.data_ptr(),
+                        act_ss_t.data_ptr(),
+                        act_bc2_t.data_ptr(),
+                        nz_t.data_ptr(),
+                        len(active_ids),
+                        int(elems_per_expert),
+                        float(st.beta1),
+                        float(st.beta2),
+                        float(st.eps),
+                        float(grad_scale),
+                        float(clip_max),
+                        float(DELTA_U_MAX),
+                        need_mask,
+                    )
+                else:
+                    assert (
+                        st.delta_u_i16 is not None
+                        and st.m_q is not None
+                        and st.m_s is not None
+                        and st.sv_q is not None
+                        and st.sv_s is not None
+                    )
+                    run_max = self.lib.cpu_adamw_step_int16_per_expert(
+                        st.delta_u_i16.data_ptr(),
+                        st.m_q.data_ptr(),
+                        st.m_s.data_ptr(),
+                        st.sv_q.data_ptr(),
+                        st.sv_s.data_ptr(),
+                        st.host_grad_accum.data_ptr(),
+                        z_ptr,
+                        ft.data_ptr(),
+                        act_e_t.data_ptr(),
+                        act_ss_t.data_ptr(),
+                        act_bc2_t.data_ptr(),
+                        nz_t.data_ptr(),
+                        len(active_ids),
+                        int(blocks_per_expert),
+                        int(st.block_size),
+                        float(st.beta1),
+                        float(st.beta2),
+                        float(st.eps),
+                        float(grad_scale),
+                        float(clip_max),
+                        float(DELTA_U_MAX),
+                        need_mask,
+                    )
+                st.nonzero_residual_experts = [bool(v) for v in nz_t.tolist()]
+                new_max = max(float(run_max), st.max_abs_delta_u if (not all(active_flags)) else 0.0)
                 st.max_abs_delta_u = float(new_max)
                 st.has_host_grad = False
         except BaseException as exc:
@@ -1455,9 +1576,16 @@ class AsyncHostTrellisOptimizer:
         )
         self._pending_flat_tables_cpu = None
         z_slices_cpu: dict[int, torch.Tensor] = {}
+        # Snapshot per-bucket expert masks & LR scales before returning so callers can safely
+        # clear masks on the main thread while the async CPU AdamW worker runs in parallel.
+        mask_snapshots: dict[int, tuple[list[bool] | None, list[float] | None]] = {}
         for idx, (bucket, st, _) in enumerate(self.entries):
             if not st.enabled or not st.has_host_grad:
                 continue
+            mask_snapshots[idx] = (
+                list(st.active_expert_mask) if st.active_expert_mask is not None else None,
+                list(st.expert_lr_scales) if st.expert_lr_scales is not None else None,
+            )
             if bucket.bits not in flat_tables_cpu:
                 flat_tables_cpu[bucket.bits] = (
                     bucket.active_table(self.table_bank).detach().cpu().float().reshape(-1).contiguous()
@@ -1468,12 +1596,12 @@ class AsyncHostTrellisOptimizer:
         if self.async_cpu_step:
             self._worker = threading.Thread(
                 target=self._run_cpu_step_sync,
-                args=(lr_scale, grad_scale, flat_tables_cpu, z_slices_cpu),
+                args=(lr_scale, grad_scale, flat_tables_cpu, z_slices_cpu, mask_snapshots),
                 daemon=True,
             )
             self._worker.start()
         else:
-            self._run_cpu_step_sync(lr_scale, grad_scale, flat_tables_cpu, z_slices_cpu)
+            self._run_cpu_step_sync(lr_scale, grad_scale, flat_tables_cpu, z_slices_cpu, mask_snapshots)
             if self._worker_exc is not None:
                 exc = self._worker_exc
                 self._worker_exc = None

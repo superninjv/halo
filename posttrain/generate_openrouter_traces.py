@@ -7,7 +7,7 @@ or custom BCD queues), re-tokenizing bit-exact via `Inkling-2-Mini`'s `chat_temp
 every output JSONL row drops directly into `heal.pack_shards` (`prompt_token_ids` + `token_ids`).
 
 Safety & reliability invariants:
-  - Loads the OpenRouter API key from `OPENROUTER_API_KEY` env var or `/home/jack/Secretsss`
+  - Loads the OpenRouter API key from `OPENROUTER_API_KEY` env var (or optional `--secrets-file` / `SECRETS_FILE`)
     and actively redacts the key, any `sk-or-...` token, and any `Bearer ...` header from ALL
     error strings, logs, and receipts.
   - Enforces a true cumulative dollar budget ceiling (`--max-budget-usd`) across BOTH prior spend
@@ -50,8 +50,10 @@ from prose_slop_filter import score_prose_slop  # noqa: E402
 
 os.umask(0o077)
 
-DEFAULT_MODEL_DIR = Path("/mnt/nvme-corpus/models/Inkling-2-Mini")
-DEFAULT_SECRETS_FILE = Path("/home/jack/Secretsss")
+DEFAULT_MODEL_DIR = Path(os.environ.get("INKLING_MODEL_DIR", str(Path.cwd() / "models" / "Inkling-2-Mini")))
+DEFAULT_SECRETS_FILE: Path | None = (
+    Path(os.environ["SECRETS_FILE"]) if os.environ.get("SECRETS_FILE") else None
+)
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 HF_ROUTER_URL = "https://router.huggingface.co/v1/chat/completions"
 DEFAULT_MODEL_ID = "thinkingmachines/inkling-2-mini"
@@ -93,13 +95,15 @@ def _contains_secret(text: str, api_key: str = "") -> bool:
     return bool(_SECRET_TOKEN_RE.search(text))
 
 
-def load_openrouter_api_key(secrets_path: Path = DEFAULT_SECRETS_FILE) -> str:
-    """Load OpenRouter API key from env or `/home/jack/Secretsss` without ever exposing it in logs."""
+def load_openrouter_api_key(secrets_path: Path | None = DEFAULT_SECRETS_FILE) -> str:
+    """Load OpenRouter API key from `OPENROUTER_API_KEY` or an explicit secrets file without ever exposing it in logs."""
     env_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if env_key:
         return env_key
-    if not secrets_path.is_file() or secrets_path.is_symlink():
-        raise FileNotFoundError(f"OpenRouter API key not set in OPENROUTER_API_KEY and {secrets_path} missing")
+    if secrets_path is None or not secrets_path.is_file() or secrets_path.is_symlink():
+        raise FileNotFoundError(
+            f"OpenRouter API key not set in OPENROUTER_API_KEY and secrets file {secrets_path!r} not provided or missing"
+        )
     lines = secrets_path.read_text(encoding="utf-8", errors="ignore").splitlines()
     for i, raw in enumerate(lines):
         s = raw.strip()
@@ -120,14 +124,16 @@ def load_openrouter_api_key(secrets_path: Path = DEFAULT_SECRETS_FILE) -> str:
     raise RuntimeError("Could not locate an OpenRouter API key (sk-or-...) in secrets file")
 
 
-def load_hf_api_key(secrets_path: Path = DEFAULT_SECRETS_FILE) -> str:
-    """Load Hugging Face router token from env or `/home/jack/Secretsss` without ever exposing it in logs."""
+def load_hf_api_key(secrets_path: Path | None = DEFAULT_SECRETS_FILE) -> str:
+    """Load Hugging Face router token from `HF_TOKEN` or an explicit secrets file without ever exposing it in logs."""
     for env_name in ("HF_TOKEN", "HUGGINGFACE_API_KEY"):
         env_key = os.environ.get(env_name, "").strip()
         if env_key:
             return env_key
-    if not secrets_path.is_file() or secrets_path.is_symlink():
-        raise FileNotFoundError(f"HF token not set in HF_TOKEN and {secrets_path} missing")
+    if secrets_path is None or not secrets_path.is_file() or secrets_path.is_symlink():
+        raise FileNotFoundError(
+            f"HF token not set in HF_TOKEN and secrets file {secrets_path!r} not provided or missing"
+        )
     lines = secrets_path.read_text(encoding="utf-8", errors="ignore").splitlines()
     for i, raw in enumerate(lines):
         s = raw.strip()

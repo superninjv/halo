@@ -1,0 +1,27 @@
+# Synkling 2 Mini — Stage 2 Continuous-BF16 Sculpted Box-12 Quantization Config
+# Run natively via Halo (zero PYTHONPATH):
+#   halo run synkling/quant -- --config competition/box12_quant_config.yaml \
+#       --model-dir ./models/Inkling-2-Mini --data-dir ./cal_data \
+#       --work-root ./quant_work --export-dir ./out/box12_t3_quant
+
+mode: refit-v2
+stages: all
+
+# Stage 0: single-applied continuous-BF16 T3 (Loop50_Coda100_wo_ud) sculpting before quantization
+sculpt_t3: true
+basis_file: posttrain/excision/results_teacher_sculptor_v1/teacher_sculptor_basis_L6_L23.pt
+sculpt_preset: Loop50_Coda100_wo_ud
+loop_alpha: 0.5
+coda_alpha: 1.0
+
+# Mixed-bit 2..5b Trellis + 5-bit b5c dense cut targeting <= 9.45 GB GPU weights-only
+target_expert_gb: 8.61
+bw_weight: 0.35
+sens_deployed_dense: true
+sens_include_assistant: true
+
+# Zero-byte challenger arms (scored independently before export)
+dense_hscale: true
+refine_scale: true
+joint_scales: true
+polish_choices: false

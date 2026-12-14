@@ -3282,7 +3282,20 @@ class StandaloneInklingStage(nn.Module):
 
     def enable_deferred_trellis_bwd(self, enabled: bool = True) -> None:
         """Enable once-per-step Trellis STE backward (0 GB extra VRAM in Phase 1, 16x fewer STE passes!)."""
-        for part in self.iter_trellis_parts():
+        parts = list(self.iter_trellis_parts())
+        if enabled:
+            # Release all per-bucket GPU `grad_accum` buffers before allocating contiguous
+            # `_deferred_dw` buffers so PyTorch's caching allocator doesn't fragment near 96 GB.
+            released = False
+            for part in parts:
+                for bucket in part.buckets.values():
+                    st = getattr(bucket, "offload_state", None)
+                    if st is not None and hasattr(st, "release_gpu_grad_accum") and getattr(st, "grad_accum", None) is not None:
+                        st.release_gpu_grad_accum()
+                        released = True
+            if released and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        for part in parts:
             part.enable_deferred_dw(bool(enabled))
 
     @torch.no_grad()

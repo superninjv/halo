@@ -1,0 +1,50 @@
+# Synkling 2 Mini — Stage 3 Full-Parameter Box-12 QAH Healing Config (PyTorch PP=1 / PP=2)
+# Run natively via Halo (zero PYTHONPATH):
+#   halo launch distillation/box12-heal competition/box12_heal_config.yaml --nproc 2 \
+#       --shipped-dir ./models/Inkling-2-Mini --fit-dir ./out/box12_t3_quant \
+#       --windows ./packs/public_train_16k.pack --eval-windows ./packs/public_held1_replies_64k.pack \
+#       --output-dir ./out/box12_t3_healed
+
+mode: train
+fit_tag: public-v945-bw-kkt
+dense_output_name: dense.fit-attn-b5c-out-b5c-healed.safetensors
+teacher_sculptor_basis: posttrain/excision/results_teacher_sculptor_v1/teacher_sculptor_basis_L6_L23.pt
+
+# Topology & memory (PP=2 across 2x RTX PRO 6000 / 2x B200)
+pp_size: 2
+pp_schedule: auto
+seq_len: 16384
+grad_accum: 16
+offload_u_lat: true
+offload_precision: int16
+offload_gpu_grad_accum: true
+async_cpu_step: true
+activation_checkpointing: true
+ac_mode: auto
+
+# TurboQuant KV fake-quant STE on the 8 global visits (teacher stays exact BF16)
+kv_quant_mode: glob8_k4_v3_pk8
+kv_quant_prob: 0.85
+kv_quant_sign_seed: 20261201
+
+# Full-parameter 24.46B on-quant distillation + Fisher-Viterbi periodic resnap
+train_codes: true
+train_scales: true
+train_tables: true
+train_controllers: true
+train_sconv: true
+train_queries: true
+max_steps: 100
+warmup_steps: 20
+lr_2b: 0.0025
+lr_scale: 1.0e-5
+lr_table: 1.0e-4
+lr_controllers: 2.0e-5
+lr_sconv: 2.0e-5
+lr_queries: 3.0e-5
+reverse_kl_weight: 0.08
+hidden_align_weight: 0.05
+resnap_every: 8
+proximal_pull: 0.15
+resnap_use_fisher: true
+seed: 20261213

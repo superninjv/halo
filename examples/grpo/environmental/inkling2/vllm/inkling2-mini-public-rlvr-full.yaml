@@ -1,19 +1,14 @@
-# Environmental GRPO — thinkingmachines/Inkling-2-Mini full-parameter (non-LoRA) RLVR on the 10-domain
-# public synHalo1 suite (`synhalo_public_rlvr`: 310 train / 75 disjoint eval tasks across multi-language
-# algorithms, 5-lang interface benchmarks, exec tool use, RSIE kernels, Redstone DRC & sim rewrite,
-# headless Factorio, Hunch C11 ranker, subagent delegation, and Lean 4 ontology verification).
+# Environmental GRPO — thinkingmachines/Inkling-2-Mini full-parameter (non-LoRA) RLVR on the 19-domain
+# public SynRL suite (`synhalo_public_rlvr`, loaded strictly externally via `SYNRL_TASKS_DIR` / `--tasks-dir`).
 #
-# Standard Halo environmental-GRPO launch (auto-registers `synhalo_*` via scripts/training/grpo/environmental.py):
-#   CUDA_VISIBLE_DEVICES=0,1 torchrun --nproc_per_node=2 scripts/training/grpo/environmental.py \
-#     examples/grpo/environmental/inkling2/vllm/inkling2-mini-public-rlvr-full.yaml
+# Standard Halo environmental-GRPO launch (auto-registers `synhalo_public_rlvr` via `posttrain.synrl_tasks_adapter`):
+#   SYNRL_TASKS_DIR=/path/to/synoros-tasks halo launch grpo/environmental \
+#     examples/grpo/environmental/inkling2/vllm/inkling2-mini-public-rlvr-full.yaml --nproc 2
 #
-# Native 1-GPU Box-12 Trellis + TurboQuant KV (`glob8_k4_v3_pk8`) RLVR + Hindsight-SDPO launch
-# (9.45 GB packed weights, co-located sglang-trellis actor + StandaloneInklingStage learner, router-unlocked):
-#   PYTHONPATH=.:posttrain:posttrain/trellis:scripts:<sglang-trellis> python -B scripts/run_box12_halo_rlvr.py \
+# Native 2-GPU PipelineRL Box-12 Trellis + TurboQuant KV (`glob8_k4_v3_pk8`) uncapped 1M RLVR + SDPO + RLHT launch:
+#   halo launch grpo/box12-rlvr competition/box12_rlvr_config.yaml \
 #     --base <inkling2-mini> --checkpoint <box12-ckpt> --dense <box12-ckpt>/dense.fit-attn-b5c-out-b5c-healed.safetensors \
-#     --signs <tq-signs> --fit-tag arm-refsc-42a2e749d0f12f65756e32b5e3520434 --base-sha <sha256-of-SHA256SUMS> \
-#     --manifests posttrain/data/halo_box12_public_v1 --out <run-dir> --seed 20261213 \
-#     --streams 8 --effort 0.6 --max-new 2048 --workers 2 --train-router --beta 0.0
+#     --tasks-dir <synoros-tasks> --atlas-path <deep_expert_atlas_3072_v4.json> --out <run-dir>
 
 # --- Model ---
 model_name_or_path: thinkingmachines/Inkling-2-Mini
@@ -26,7 +21,7 @@ moe_balancing: none
 # --- Full-parameter RL (no LoRA) ---
 use_peft: false
 
-# --- Environment (registered natively via posttrain.rlvr.halo_adapter) ---
+# --- Environment (registered natively via posttrain.synrl_tasks_adapter; set SYNRL_TASKS_DIR) ---
 environment_type: synhalo_public_rlvr
 max_turns: 1
 
@@ -35,16 +30,14 @@ rollout_connection_timeout: 600.0
 request_timeout: 300.0
 rollout_actor_budget: 16
 max_concurrent_rollouts: 16
-rollout_temperature: 0.8
-rollout_top_p: 0.95
+rollout_temperature: 0.6
 rollout_max_tokens: 2048
 enable_prefetch: false
 
-# --- Dataset (disjoint public manifest built by scripts/run_box12_halo_rlvr.py --manifests-only) ---
+# --- Dataset (external manifest generated from SYNRL_TASKS_DIR via scripts/run_box12_halo_rlvr.py --manifests-only) ---
 dataset:
-  - posttrain/data/halo_box12_public_v1/train.jsonl
-prompt_field: prompt
-context_fields: [id, domain, split, problem_id, seed, prompt, meta]
+  - ./manifests_public/train.jsonl
+context_fields: [id, domain, split, problem_id, seed, prompt, grader, meta]
 max_prompt_length: null
 
 # --- GRPO / DAPO ---

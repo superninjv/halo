@@ -1871,7 +1871,11 @@ def write_split_artifacts(
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--output-dir", type=Path, required=True, help="New non-existent output directory (published atomically)")
-    ap.add_argument("--cache-dir", type=Path, default=Path("/home/jack/projects/halocompetition/public_data/_cache"))
+    ap.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=Path(os.environ.get("INKLING_CACHE_DIR", str(Path.cwd() / "public_data" / "_cache"))),
+    )
     ap.add_argument("--tokenizer", default=os.environ.get("INKLING_TOKENIZER_DIR", "thinkingmachines/Inkling-2-Mini"))
     ap.add_argument("--tokenizer-revision", default="main")
     ap.add_argument("--secrets-file", type=Path, default=None, help="Optional explicit secrets file (default: env vars only)")

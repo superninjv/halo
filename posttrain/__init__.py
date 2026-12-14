@@ -1,13 +1,5 @@
-"""PatchGuard-RL post-training environment, policies, task templates, and training configs."""
+"""Post-training helpers and native Box-12 Trellis trainer modules (task environments live externally)."""
 
 from __future__ import annotations
 
-__all__ = ["PatchGuardEnvironment", "register_patchguard_environment"]
-
-
-def __getattr__(name: str):
-    if name in __all__:
-        from posttrain import patchguard_env
-
-        return getattr(patchguard_env, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+__all__: list[str] = []

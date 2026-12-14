@@ -6,18 +6,34 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 from collections import defaultdict
 from pathlib import Path
 
-from rlvr.bias_bench_env import BiasBenchEnv
-from transformers import AutoTokenizer
+
+def _wire_tasks_dir(tasks_dir: Path | None = None) -> None:
+    raw = str(tasks_dir) if tasks_dir is not None else os.environ.get("SYNRL_TASKS_DIR")
+    if not raw:
+        return
+    td = Path(raw).expanduser().resolve()
+    for cand in (td / "envs", td.parent / "envs"):
+        if cand.is_dir() and str(cand) not in sys.path:
+            sys.path.insert(0, str(cand))
+            break
 
 
-def score_run(greedy_jsonl: Path, eval_manifest: Path, tok: AutoTokenizer) -> dict:
+from transformers import AutoTokenizer  # noqa: E402
+
+
+def score_run(greedy_jsonl: Path, eval_manifest: Path, tok: AutoTokenizer, tasks_dir: Path | None = None) -> dict:
+    _wire_tasks_dir(tasks_dir)
+    from rlvr.bias_bench_env import BiasBenchEnv  # noqa: PLC0415
+
     env = BiasBenchEnv()
     manifest_rows = {
         row["id"]: row
-        for row in (json.loads(l) for l in eval_manifest.read_text(encoding="utf-8").splitlines() if l.strip())
+        for row in (json.loads(raw) for raw in eval_manifest.read_text(encoding="utf-8").splitlines() if raw.strip())
     }
     prompt_to_text: dict[str, str] = {}
     eos_counts = defaultdict(lambda: [0, 0])
@@ -128,14 +144,15 @@ def main() -> int:
     ap.add_argument("--eval-manifest", type=Path, required=True)
     ap.add_argument("--greedy-jsonl", type=Path, required=True)
     ap.add_argument("--compare-greedy", type=Path, default=None)
+    ap.add_argument("--tasks-dir", type=Path, default=None, help="External synoros-tasks root (or set SYNRL_TASKS_DIR)")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
     tok = AutoTokenizer.from_pretrained(args.base, local_files_only=True)
-    after = score_run(args.greedy_jsonl, args.eval_manifest, tok)
+    after = score_run(args.greedy_jsonl, args.eval_manifest, tok, tasks_dir=args.tasks_dir)
     out = {"current": after}
     if args.compare_greedy is not None:
-        before = score_run(args.compare_greedy, args.eval_manifest, tok)
+        before = score_run(args.compare_greedy, args.eval_manifest, tok, tasks_dir=args.tasks_dir)
         out["before"] = before
     args.out.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(out, indent=2))

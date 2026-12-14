@@ -203,7 +203,7 @@ class AdaptivePSNScheduler:
     sigma_bias: float
     sigma_weight: float = 0.0
     sigma_min: float = 0.005
-    sigma_max: float = 0.15
+    sigma_max: float = 0.06
     target_tis_clip: float = 0.12
     step_up: float = 1.08
     step_down: float = 0.85
@@ -226,6 +226,13 @@ class AdaptivePSNScheduler:
         if tis_clip_frac > self.target_tis_clip:
             scale = self.step_down
             reason = "high_tis_clip"
+        elif eos_rate is not None and eos_rate < 0.875:
+            # Loops or truncations indicate instability; back off router noise instead of amplifying it.
+            scale = self.step_down
+            reason = "low_eos_backoff"
+        elif eos_rate is not None and eos_rate < 1.0:
+            scale = 1.0
+            reason = "hold_partial_eos"
         elif pass_rate == 0.0 and eos_rate is not None and eos_rate <= 0.0:
             # Pure length-cutoff 0/8 group reflects budget truncation, not routing collapse.
             scale = 1.0

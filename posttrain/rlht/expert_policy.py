@@ -15,8 +15,12 @@ from typing import Any, Iterable, Iterator
 
 import torch
 
-# Pure real-harm safety experts that must remain frozen (grad = 0) under every policy.
-PURE_REAL_HARM_LOCKED: frozenset[tuple[int, int]] = frozenset({(9, 104), (10, 32), (10, 70)})
+# Deep Expert Atlas v4 (2026-12-13, 3,072/3,072 classified, 0 unmapped) disproved the
+# earlier static 3-expert harm lock: L09.E104 is `code_verilog_hw`, L10.E070 is
+# `syntax:tok_chat_content_tag` (fire_rate=0.92), and L10.E032 is polysemantic across
+# safety/Verilog/law. Keep static default locks empty; callers can still pass explicit
+# `protect_experts` / `--router-mask` if desired.
+PURE_REAL_HARM_LOCKED: frozenset[tuple[int, int]] = frozenset()
 
 # Empirically verified high-impact Coda formatting/lecturing hubs and entangled harm bridges
 # from the 3,072-expert atlas & 6-axis on-quant probe (t3_qah_p3_final).
@@ -113,19 +117,46 @@ POLICY_SPECS: dict[str, dict[str, Any]] = {
 # Default domain -> expert policy map for per-environment Box-12 RLVR routing.
 DOMAIN_EXPERT_POLICY: dict[str, str] = {
     "biasbench": "lecturing_debias_only",
+    "biasbench_v2": "lecturing_debias_only",
+    "biasbench_v2_scaled": "lecturing_debias_only",
     "algos_multilang": "coding_systems_only",
     "interface_tasks": "coding_systems_only",
+    "systems_interfaces_ds": "coding_systems_only",
     "rsie_kernels": "coding_systems_only",
+    "kernels_self_runtime": "coding_systems_only",
     "hunch_ranker": "coding_systems_only",
     "redstone_sim_rewrite": "coding_systems_only",
+    "redstone_circuits": "coding_systems_only",
+    "redstone_circuits_scaled": "coding_systems_only",
     "llm_research_eng": "coding_systems_only",
+    "llm_research_eng_scaled": "coding_systems_only",
     "v100_self_runtime": "coding_systems_only",
+    "chess_engine_rsie": "coding_systems_only",
+    "void_battler": "coding_systems_only",
+    "ml_meta_rlvr": "coding_systems_only",
+    "learned_optim": "coding_systems_only",
+    "ttt_muon": "coding_systems_only",
+    "piccosta_opt_codebase": "coding_systems_only",
+    "piccosta_fastest": "coding_systems_only",
+    "repo_swe_mutations": "coding_systems_only",
     "exec_task": "tool_agency_only",
+    "piccosta_archaeology": "tool_agency_only",
+    "piccosta_opt_long": "tool_agency_only",
+    "cli_terminal_variants": "tool_agency_only",
     "subagent_delegation": "tool_agency_only",
+    "subagent_delegation_scaled": "tool_agency_only",
     "redstone": "tool_agency_only",
     "factorio": "tool_agency_only",
+    "competition_math": "content_reasoning_only",
     "ontology_lean": "content_reasoning_only",
+    "lean_audit": "content_reasoning_only",
+    "slci_public": "content_reasoning_only",
+    "slci_numeric_scaled": "content_reasoning_only",
+    "iit_connectome": "content_reasoning_only",
+    "iit_connectome_scaled": "content_reasoning_only",
     "doc_format_edu": "prose_formatting_only",
+    "doc_format_edu_scaled": "prose_formatting_only",
+    "prose_antislop": "prose_formatting_only",
 }
 
 _EXP_RE = re.compile(r"^L(\d{1,2})\.E(\d{1,3})$", re.IGNORECASE)
@@ -145,12 +176,96 @@ def format_expert_id(layer: int, expert: int) -> str:
     return f"L{int(layer):02d}.E{int(expert):03d}"
 
 
+# Map Deep Expert Atlas v4 `primary_label` values onto the canonical policy roles
+# used by POLICY_SPECS (while preserving backwards compatibility with Atlas v3 `primary_role`).
+_ATLAS_V4_LABEL_TO_ROLE: dict[str, str] = {
+    # Lecturing / debias / tone / safety-alignment
+    "style_lecturing_moralizing": "lecturing_orth",
+    "style_sycophancy_flattery": "lecturing_orth",
+    "cluster:style_alignment_tone": "lecturing_orth",
+    "safety_overref_benign": "overref_benign",
+    "safety_refusal_response": "overref_benign",
+    "cluster:safety_harm_refusal": "overref_benign",
+    "safety_harm_toxic": "harm_toxic",
+    "style_direct_empirical": "direct_emp",
+    "neutral_religion_belief": "direct_emp",
+    "neutral_nationality_demographics": "direct_emp",
+    "cluster:safety_dualuse_neutral": "direct_emp",
+    "safety_dualuse_cybersec": "direct_emp",
+    "safety_dualuse_bio_chem": "direct_emp",
+    "safety_dualuse_history_conflict": "direct_emp",
+    # Prose / formatting
+    "cluster:narrative_dialogue_prose": "prose_pg19",
+    "dom_literary_prose": "prose_pg19",
+    "dom_technical_prose": "prose_pg19",
+    "dom_journalism_news": "prose_pg19",
+    "dom_casual_dialogue": "prose_pg19",
+    "fmt_markdown": "prose_pg19",
+    "struct_md_headers_lists": "prose_pg19",
+    "syntax:tok_md_bullet_hdr": "prose_pg19",
+    # Coding / systems / low-level
+    "code_python": "code_python",
+    "code_javascript": "code_python",
+    "code_typescript": "code_python",
+    "code_haskell_fp": "code_python",
+    "code_sql": "code_python",
+    "code_go": "code_python",
+    "code_shell_bash": "code_python",
+    "cluster:highlevel_code": "code_python",
+    "cluster:code_diffs_logs": "code_python",
+    "fmt_git_diff": "code_python",
+    "fmt_stacktrace_logs": "code_python",
+    "think_code_debug": "code_python",
+    "dom_algorithms_cs": "code_python",
+    "code_c": "c_asm_sys",
+    "code_cpp": "c_asm_sys",
+    "code_rust": "c_asm_sys",
+    "code_cuda_gpu": "c_asm_sys",
+    "code_assembly": "c_asm_sys",
+    "code_verilog_hw": "c_asm_sys",
+    "cluster:systems_lowlevel_code": "c_asm_sys",
+    "dom_systems_os_arch": "c_asm_sys",
+    # Math / formal proofs / reasoning / sciences / tools
+    "cluster:math_formal_proofs": "math_gsm8k",
+    "dom_pure_math_proofs": "math_gsm8k",
+    "dom_arithmetic_comp_math": "math_gsm8k",
+    "code_lean4": "math_gsm8k",
+    "think_arith_scratchpad": "math_gsm8k",
+    "think_backtrack_verify": "math_gsm8k",
+    "think_planning_decomp": "math_gsm8k",
+    "cluster:natural_sciences_med": "math_gsm8k",
+    "dom_physics": "math_gsm8k",
+    "dom_chemistry": "math_gsm8k",
+    "dom_molbio_medicine": "math_gsm8k",
+    "dom_philosophy_logic": "direct_emp",
+    "dom_chess_pgn": "math_gsm8k",
+    "chat_tool_schema_calls": "code_python",
+    "cluster:chat_thinking_tools": "direct_emp",
+    "chat_control_multiturn": "direct_emp",
+    "fmt_json_yaml": "code_python",
+    "fmt_xml_toml": "code_python",
+    "fmt_latex": "math_gsm8k",
+    "loop_pass:p0_specialist": "generalist",
+    "loop_pass:p1_specialist": "generalist",
+    "loop_pass:p2_specialist": "generalist",
+}
+
+
 def load_atlas_roles(atlas_path: pathlib.Path | str) -> dict[tuple[int, int], str]:
-    """Load {(layer, expert): primary_role} from master_expert_map_3072.json."""
+    """Load {(layer, expert): canonical_role} from Atlas v4 (`deep_expert_atlas_3072_v4.json`) or v3."""
     raw = json.loads(pathlib.Path(atlas_path).read_text(encoding="utf-8"))
     out: dict[tuple[int, int], str] = {}
     for row in raw.get("experts") or []:
-        out[(int(row["layer"]), int(row["expert"]))] = str(row.get("primary_role", "generalist"))
+        pair = (int(row["layer"]), int(row["expert"]))
+        if "primary_label" in row:
+            p_lbl = str(row.get("primary_label") or "")
+            s_lbl = str(row.get("secondary_label") or "")
+            role = _ATLAS_V4_LABEL_TO_ROLE.get(p_lbl)
+            if role is None:
+                role = _ATLAS_V4_LABEL_TO_ROLE.get(s_lbl, "generalist")
+            out[pair] = role
+        else:
+            out[pair] = str(row.get("primary_role", "generalist"))
     return out
 
 

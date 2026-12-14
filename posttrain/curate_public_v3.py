@@ -1967,7 +1967,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mode", choices=("stage-a", "finalize"), required=True)
     ap.add_argument("--stage-a-dir", type=Path, required=True)
-    ap.add_argument("--cache-dir", type=Path, default=Path("/home/jack/projects/halocompetition/public_data/_cache_v2"))
+    ap.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=Path(os.environ.get("INKLING_CACHE_DIR", str(Path.cwd() / "public_data" / "_cache_v2"))),
+    )
     ap.add_argument("--native-traces-dir", type=Path, default=None, help="Output shard dir from shard_fast.py (required for finalize)")
     ap.add_argument("--output-dir", type=Path, default=None, help="Final output dir (required for finalize)")
     ap.add_argument("--tokenizer", default=os.environ.get("INKLING_TOKENIZER_DIR", "thinkingmachines/Inkling-2-Mini"))

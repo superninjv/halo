@@ -385,8 +385,12 @@ def run_stage_b_on_h100(
 
 @app.local_entrypoint()
 def main(
-    queue_file: str = "/home/jack/projects/halocompetition/public_data/public_long1_v3_clean_stage_a/public_trace_queue.jsonl",
-    local_out_dir: str = "/home/jack/projects/halocompetition/public_data/public_long1_v3_clean_native_traces",
+    queue_file: str = os.environ.get(
+        "INKLING_STAGE_A_QUEUE", "public_data/public_long1_v3_clean_stage_a/public_trace_queue.jsonl"
+    ),
+    local_out_dir: str = os.environ.get(
+        "INKLING_STAGE_B_OUT_DIR", "public_data/public_long1_v3_clean_native_traces"
+    ),
     run_tag: str = "public_long1_v3_clean",
     streams: int = 64,
     max_model_len: int = 32768,

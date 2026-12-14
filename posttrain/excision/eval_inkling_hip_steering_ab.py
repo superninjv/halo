@@ -60,8 +60,10 @@ from posttrain.excision.eval_excision_vs_abliteration import (
     write_markdown_verbatim_report,
 )
 
-DEFAULT_ENGINE = Path("/home/jack/projects/inkling-runtime/runtime_hip/inkling_serve")
-DEFAULT_MODEL_DIR = Path("/mnt/nvme-corpus/models/Inkling-2-Mini")
+DEFAULT_ENGINE = Path(
+    os.environ.get("INKLING_ENGINE_BIN", str(REPO_ROOT / "posttrain" / "runtime_hip" / "inkling_serve"))
+)
+DEFAULT_MODEL_DIR = Path(os.environ.get("INKLING_MODEL_DIR", str(Path.cwd() / "models" / "Inkling-2-Mini")))
 END_SAMPLING_TOKEN = "<|content_model_end_sampling|>"
 THINK_TOKEN = "<|content_thinking|>"
 TEXT_TOKEN = "<|content_text|>"

@@ -18,6 +18,7 @@ import dataclasses
 import gzip
 import json
 import pathlib
+import random
 import re
 from typing import Any, Callable, Iterable, Sequence
 
@@ -159,7 +160,8 @@ def parse_piccosta_trace(
         tools = _normalize_tools(record.get("tools"), remap_python_to_exec=remap_python_to_exec)
         n_exec = int(record.get("n_exec") or 0)
         n_ctx = int(record.get("n_ctx") or 0)
-        return (msgs, tools, n_exec, n_ctx) if (msgs and (n_exec > 0 or n_ctx > 0)) else None
+        n_sub = int(record.get("n_subagent") or 0)
+        return (msgs, tools, n_exec, n_ctx) if (msgs and (n_exec > 0 or n_ctx > 0 or n_sub > 0)) else None
     msgs: list[dict[str, Any]] = []
     n_exec = 0
     n_ctx = 0
@@ -288,6 +290,26 @@ def _count_token_span_tool_calls(tok: Any, ids: Sequence[int], mask: Sequence[bo
     return n_exec, n_ctx
 
 
+def _has_inkling_markers(tok: Any) -> bool:
+    if not hasattr(tok, "convert_tokens_to_ids"):
+        return False
+    unk = getattr(tok, "unk_token_id", None)
+    toks = (
+        "<|message_model|>",
+        "<|content_model_end_sampling|>",
+        "<|message_system|>",
+        "<|message_user|>",
+        "<|message_tool|>",
+    )
+    ids: list[int] = []
+    for name in toks:
+        tid = tok.convert_tokens_to_ids(name)
+        if not isinstance(tid, int) or tid < 0 or (unk is not None and tid == unk):
+            return False
+        ids.append(tid)
+    return len(set(ids)) == len(toks)
+
+
 def tokenize_multiturn_with_assistant_mask(
     tok: Any,
     messages: Sequence[dict[str, Any]],
@@ -298,13 +320,15 @@ def tokenize_multiturn_with_assistant_mask(
 ) -> tuple[tuple[int, ...], tuple[bool, ...], int, bool, int, int] | None:
     """Render Inkling native chat template and compute exact per-token assistant loss mask.
 
-    Builds the mask incrementally at exact turn boundaries by diffing the native
-    `apply_chat_template` prefix before and after each assistant message, so
-    special-token boundaries (including `<|message_model|>` through
-    `<|content_model_end_sampling|>`) match the serving runtime bit-for-bit.
+    Uses single-pass O(T) native special-token scanning when Inkling role markers are
+    present in the tokenizer (bit-exact with prefix diffing), falling back to incremental
+    turn-boundary prefix diffing for generic/mock tokenizers.
     Returns `(input_ids, loss_mask, n_asst_turns, truncated, n_exec_kept, n_ctx_kept)`
     where tool counts are recounted strictly over the retained supervised turns.
     """
+    if _has_inkling_markers(tok):
+        return _tokenize_by_inkling_markers(tok, messages, tools, effort=effort, max_seq_len=max_seq_len)
+
     full_ids: list[int] = []
     loss_mask: list[bool] = []
     msg_lens: list[int] = []
@@ -465,6 +489,7 @@ def load_piccosta_exec_sft_dataset(
     exclude_patterns: Sequence[str] = DEFAULT_EXCLUDE_PATTERNS,
     max_examples: int | None = None,
     include_late_windows: bool = True,
+    shuffle_seed: int | None = None,
 ) -> list[MultiTurnExecExample]:
     """Load deduplicated passing multi-turn `exec`/`context` traces excluding held-out seeds.
 
@@ -473,10 +498,12 @@ def load_piccosta_exec_sft_dataset(
     clean turn-boundary continuation window around the first dropped `context` call (or a
     late `exec` call) so long-horizon context management is not wiped out by prefix truncation.
     """
+    limit: int | None = int(max_examples) if (max_examples is not None and int(max_examples) > 0) else None
     seen_ids: set[str] = set()
     examples: list[MultiTurnExecExample] = []
     excl_re = re.compile("|".join(re.escape(p) for p in exclude_patterns), re.I) if exclude_patterns else None
 
+    raw_records: list[dict[str, Any]] = []
     for path in jsonl_paths:
         p = pathlib.Path(path)
         if not p.exists():
@@ -493,93 +520,118 @@ def load_piccosta_exec_sft_dataset(
                 seen_ids.add(tid)
                 pillar = str(rec.get("pillar") or "")
                 arm = str(rec.get("arm") or "")
-                model = str(rec.get("model") or "")
                 rew = float(rec.get("reward") or 0.0)
                 if rew < float(min_reward):
                     continue
                 if excl_re is not None and excl_re.search(f"{tid} {pillar} {arm}"):
                     continue
-                parsed = parse_piccosta_trace(rec, remap_python_to_exec=remap_python_to_exec)
-                if parsed is None:
-                    continue
-                msgs, tools, n_exec_raw, n_ctx_raw = parsed
-                tok_res = tokenize_multiturn_with_assistant_mask(
-                    tok, msgs, tools, effort=effort, max_seq_len=max_seq_len
-                )
-                prefix_ctx = 0
-                prefix_trunc = True
-                if tok_res is not None:
-                    ids, mask, n_asst, trunc, n_exec_kept, n_ctx_kept = tok_res
-                    prefix_ctx = n_ctx_kept
-                    prefix_trunc = trunc
-                    examples.append(
-                        MultiTurnExecExample(
-                            trace_id=tid,
-                            pillar=pillar,
-                            arm=arm,
-                            model=model,
-                            reward=rew,
-                            input_ids=ids,
-                            loss_mask=mask,
-                            n_assistant_turns=n_asst,
-                            n_exec_calls=n_exec_kept,
-                            n_context_calls=n_ctx_kept,
-                            truncated=trunc,
-                        )
-                    )
-                    if max_examples is not None and len(examples) >= int(max_examples):
-                        return examples
+                raw_records.append(rec)
 
-                if include_late_windows and prefix_trunc:
-                    # Prefer anchoring on the first `context` call if any context call was truncated out;
-                    # otherwise anchor on a late `exec` turn in the second half of the trajectory.
-                    ctx_indices = [
-                        mi
-                        for mi, m in enumerate(msgs)
-                        if m.get("role") == "assistant"
-                        and any((tc.get("function") or {}).get("name") == "context" for tc in (m.get("tool_calls") or ()))
-                    ]
-                    anchor_idx: int | None = None
-                    suffix_tag = ""
-                    if n_ctx_raw > prefix_ctx and ctx_indices:
-                        anchor_idx = ctx_indices[0]
-                        suffix_tag = "#ctx_window"
-                    elif tok_res is None or n_exec_raw > (tok_res[4] if tok_res is not None else 0):
-                        exec_indices = [
-                            mi
-                            for mi, m in enumerate(msgs)
-                            if m.get("role") == "assistant"
-                            and any((tc.get("function") or {}).get("name") == "exec" for tc in (m.get("tool_calls") or ()))
-                        ]
-                        late_exec = [mi for mi in exec_indices if mi >= len(msgs) // 2]
-                        if late_exec:
-                            anchor_idx = late_exec[0]
-                            suffix_tag = "#tail_window"
-                    if anchor_idx is not None and anchor_idx > 1:
-                        win_msgs = _build_late_turn_window(msgs, anchor_idx=anchor_idx, preceding_msgs=2)
-                        win_res = tokenize_multiturn_with_assistant_mask(
-                            tok, win_msgs, tools, effort=effort, max_seq_len=max_seq_len
+    if shuffle_seed is not None and len(raw_records) > 1:
+        rng = random.Random(int(shuffle_seed))
+        # Stratify so rare context-compaction and subagent traces are guaranteed representation
+        # (up to 25% of max_examples) rather than drowned out by plain exec traces.
+        special = [r for r in raw_records if int(r.get("n_ctx") or 0) > 0 or int(r.get("n_subagent") or 0) > 0]
+        regular = [r for r in raw_records if not (int(r.get("n_ctx") or 0) > 0 or int(r.get("n_subagent") or 0) > 0)]
+        rng.shuffle(special)
+        rng.shuffle(regular)
+        if limit is not None and special:
+            spec_cap = max(1, limit // 4)
+            chosen_special = special[:spec_cap]
+            leftover = special[spec_cap:] + regular
+            rng.shuffle(leftover)
+            raw_records = chosen_special + leftover
+        else:
+            raw_records = special + regular
+            rng.shuffle(raw_records)
+
+    for rec in raw_records:
+        tid = str(rec.get("trace_id") or "")
+        pillar = str(rec.get("pillar") or "")
+        arm = str(rec.get("arm") or "")
+        model = str(rec.get("model") or "")
+        rew = float(rec.get("reward") or 0.0)
+        parsed = parse_piccosta_trace(rec, remap_python_to_exec=remap_python_to_exec)
+        if parsed is None:
+            continue
+        msgs, tools, n_exec_raw, n_ctx_raw = parsed
+        tok_res = tokenize_multiturn_with_assistant_mask(
+            tok, msgs, tools, effort=effort, max_seq_len=max_seq_len
+        )
+        prefix_ctx = 0
+        prefix_trunc = True
+        if tok_res is not None:
+            ids, mask, n_asst, trunc, n_exec_kept, n_ctx_kept = tok_res
+            prefix_ctx = n_ctx_kept
+            prefix_trunc = trunc
+            examples.append(
+                MultiTurnExecExample(
+                    trace_id=tid,
+                    pillar=pillar,
+                    arm=arm,
+                    model=model,
+                    reward=rew,
+                    input_ids=ids,
+                    loss_mask=mask,
+                    n_assistant_turns=n_asst,
+                    n_exec_calls=n_exec_kept,
+                    n_context_calls=n_ctx_kept,
+                    truncated=trunc,
+                )
+            )
+            if limit is not None and len(examples) >= limit:
+                return examples
+
+        if include_late_windows and prefix_trunc:
+            # Prefer anchoring on the first `context` call if any context call was truncated out;
+            # otherwise anchor on a late `exec` turn in the second half of the trajectory.
+            ctx_indices = [
+                mi
+                for mi, m in enumerate(msgs)
+                if m.get("role") == "assistant"
+                and any((tc.get("function") or {}).get("name") == "context" for tc in (m.get("tool_calls") or ()))
+            ]
+            anchor_idx: int | None = None
+            suffix_tag = ""
+            if n_ctx_raw > prefix_ctx and ctx_indices:
+                anchor_idx = ctx_indices[0]
+                suffix_tag = "#ctx_window"
+            elif tok_res is None or n_exec_raw > (tok_res[4] if tok_res is not None else 0):
+                exec_indices = [
+                    mi
+                    for mi, m in enumerate(msgs)
+                    if m.get("role") == "assistant"
+                    and any((tc.get("function") or {}).get("name") == "exec" for tc in (m.get("tool_calls") or ()))
+                ]
+                late_exec = [mi for mi in exec_indices if mi >= len(msgs) // 2]
+                if late_exec:
+                    anchor_idx = late_exec[0]
+                    suffix_tag = "#tail_window"
+            if anchor_idx is not None and anchor_idx > 1:
+                win_msgs = _build_late_turn_window(msgs, anchor_idx=anchor_idx, preceding_msgs=2)
+                win_res = tokenize_multiturn_with_assistant_mask(
+                    tok, win_msgs, tools, effort=effort, max_seq_len=max_seq_len
+                )
+                if win_res is not None:
+                    w_ids, w_mask, w_asst, w_trunc, w_exec, w_ctx = win_res
+                    if w_exec > 0 or w_ctx > 0:
+                        examples.append(
+                            MultiTurnExecExample(
+                                trace_id=f"{tid}{suffix_tag}",
+                                pillar=pillar,
+                                arm=arm,
+                                model=model,
+                                reward=rew,
+                                input_ids=w_ids,
+                                loss_mask=w_mask,
+                                n_assistant_turns=w_asst,
+                                n_exec_calls=w_exec,
+                                n_context_calls=w_ctx,
+                                truncated=w_trunc,
+                            )
                         )
-                        if win_res is not None:
-                            w_ids, w_mask, w_asst, w_trunc, w_exec, w_ctx = win_res
-                            if w_exec > 0 or w_ctx > 0:
-                                examples.append(
-                                    MultiTurnExecExample(
-                                        trace_id=f"{tid}{suffix_tag}",
-                                        pillar=pillar,
-                                        arm=arm,
-                                        model=model,
-                                        reward=rew,
-                                        input_ids=w_ids,
-                                        loss_mask=w_mask,
-                                        n_assistant_turns=w_asst,
-                                        n_exec_calls=w_exec,
-                                        n_context_calls=w_ctx,
-                                        truncated=w_trunc,
-                                    )
-                                )
-                                if max_examples is not None and len(examples) >= int(max_examples):
-                                    return examples
+                        if limit is not None and len(examples) >= limit:
+                            return examples
     return examples
 
 

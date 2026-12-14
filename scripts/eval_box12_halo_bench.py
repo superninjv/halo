@@ -256,7 +256,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--eval-manifest", type=Path, required=True, help="eval.jsonl from the paired public export")
     parser.add_argument("--effort", type=float, default=0.6, help="Prompt effort")
-    parser.add_argument("--max-new", type=int, default=2048, help="Generation limit per reply (1–8192)")
+    parser.add_argument("--max-new", type=int, default=2048, help="Generation limit per reply (1-32768)")
     parser.add_argument("--seed", type=int, default=20261213, help="First evaluation seed")
     parser.add_argument("--workers", type=int, default=2, help="CPU grading workers")
     parser.add_argument("--pass-k", type=int, help="Also sample k replies per prompt")
@@ -267,8 +267,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--teacher-sculptor-basis", type=Path, help="Use the pinned T3 basis instead of the shipped teacher"
     )
     args = parser.parse_args(argv)
-    if not (0 <= args.effort <= 0.99 and 1 <= args.max_new <= 8192 and args.workers > 0 and args.seed >= 0):
-        parser.error("Expected effort in [0,0.99], 1–8192 new tokens, positive workers and a nonnegative seed")
+    if not (0 <= args.effort <= 0.99 and 1 <= args.max_new <= 32768 and args.workers > 0 and args.seed >= 0):
+        parser.error("Expected effort in [0,0.99], 1-32768 new tokens, positive workers and a nonnegative seed")
     if args.pass_k is not None and args.pass_k < 1:
         parser.error("--pass-k must be positive")
     # load_actor allocates at least eight streams, even for greedy decoding.

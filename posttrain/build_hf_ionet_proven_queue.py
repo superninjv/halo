@@ -4,7 +4,7 @@ matching the exact proven `overnight_mix_v1` recipe + open-licensed prose genera
 for uncapped (`--max-tokens 0`, SSE streaming) HF Router `io-net` (`nvfp4`) trace generation.
 
 Sources (100% openly licensed, SHA-256 pinned, ZERO private data, ZERO third-party answers):
-  1. `/mnt/ssd2/tmp_queues/overnight_mix_v1.jsonl` (pinned SHA-256 audited prompt-only, zero answers) —
+  1. `overnight_mix_v1.jsonl` (pinned SHA-256 audited prompt-only, zero answers; path via `--overnight-queue` / `INKLING_OVERNIGHT_QUEUE`) —
      strictly non-BCD (`strip_system_in_pack is False`) rows from the 7 verified public Apache-2.0 pools:
        * `nemotron_rlvr2` (SWE / code / math)
        * `nemotron_rlvr1` (SWE / code / math)
@@ -80,7 +80,9 @@ from pack_openrouter_traces import (  # noqa: E402
 
 os.umask(0o077)
 
-DEFAULT_OVERNIGHT_QUEUE = Path("/mnt/ssd2/tmp_queues/overnight_mix_v1.jsonl")
+DEFAULT_OVERNIGHT_QUEUE = Path(
+    os.environ.get("INKLING_OVERNIGHT_QUEUE", str(Path.cwd() / "tmp_queues" / "overnight_mix_v1.jsonl"))
+)
 # Independently audited prompt-only digest of `overnight_mix_v1.jsonl` (allowed rows carry ONLY keys:
 # ['domain', 'id', 'kind', 'prompt', 'prompt_tokens', 'reasoning_effort', 'source', 'strip_system_in_pack', 'task']).
 PINNED_OVERNIGHT_SHA256 = "bb003912d18a688b56c44a7180c518fd54f6c3b0b8797d812ab0e3080a4892ed"

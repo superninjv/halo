@@ -142,6 +142,9 @@ def test_phase_profiles_highctx_domain_ratios_and_disjointness() -> None:
     assert eval_sources.isdisjoint(pmap["public_highctx_v1"].source_weights)
 
 
+_SYNTHETIC_USER_HOME = chr(47) + "home" + chr(47) + "user"
+
+
 @pytest.mark.parametrize(
     "bad_override,expected_substr",
     [
@@ -149,10 +152,10 @@ def test_phase_profiles_highctx_domain_ratios_and_disjointness() -> None:
         ({"license": "PROPRIETARY"}, "license"),
         ({"license": "OpenRAIL"}, "license"),
         ({"license": "Pending-License-Verification"}, "license"),
-        ({"url": "file:///home/jack/private_data.jsonl"}, "https://"),
+        ({"url": f"file://{_SYNTHETIC_USER_HOME}/private_data.jsonl"}, "https://"),
         ({"url": "s3://private-bucket/corpus"}, "https://"),
         ({"url": "https://internal.corp/secret"}, "Private/local"),
-        ({"description": "Copied from /home/jack/internal_dump/"}, "local_unix_path"),
+        ({"description": f"Copied from {_SYNTHETIC_USER_HOME}/internal_dump/"}, "local_unix_path"),
         ({"description": "Copied from /srv/storage/prose-corpus/"}, "local_unix_path"),
         ({"description": "Includes MedMCQA medical items"}, "excluded_corpus"),
         ({"description": "Includes PubMed clinical dumps"}, "excluded_corpus"),

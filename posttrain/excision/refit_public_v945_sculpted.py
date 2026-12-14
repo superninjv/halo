@@ -41,7 +41,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 for _cand in (
     Path("/content/trellis"),
     REPO_ROOT / "posttrain" / "trellis",
-    Path("/home/jack/projects/halocompetition/halo-private/posttrain/trellis"),
 ):
     if _cand.is_dir() and str(_cand) not in sys.path:
         sys.path.insert(0, str(_cand))

@@ -14,8 +14,20 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
-def run_pytorch_ref(fit_dir: str, fit_tag: str, dense_name: str, prompt_ids: list[int]) -> np.ndarray:
-    os.environ["INKLING_WEIGHTS_DIRECTORY_HERE"] = "/mnt/nvme-corpus/models/Inkling-2-Mini"
+def run_pytorch_ref(
+    fit_dir: str,
+    fit_tag: str,
+    dense_name: str,
+    prompt_ids: list[int],
+    model_dir: Path | None = None,
+) -> np.ndarray:
+    resolved_model_dir = model_dir or Path(
+        os.environ.get(
+            "INKLING_WEIGHTS_DIRECTORY_HERE",
+            os.environ.get("INKLING_MODEL_DIR", str(Path.cwd() / "models" / "Inkling-2-Mini")),
+        )
+    )
+    os.environ["INKLING_WEIGHTS_DIRECTORY_HERE"] = str(resolved_model_dir)
     os.environ["INKLING_CUT_CACHE"] = fit_dir
     from cut.grids import MemberCut
     from cut.streamed import final_states, load_model, logits as streamed_logits
@@ -27,7 +39,7 @@ def run_pytorch_ref(fit_dir: str, fit_tag: str, dense_name: str, prompt_ids: lis
         f"0-23:attention:fit={dense_name}",
         f"0-23:output:fit={dense_name}",
     ], 24)
-    model = load_model(Path("/mnt/nvme-corpus/models/Inkling-2-Mini"), torch.device("cuda"), cut)
+    model = load_model(resolved_model_dir, torch.device("cuda"), cut)
     model.settings = Settings(round_expert_inputs=False, round_to_bfloat16=False)
     with torch.no_grad():
         states = final_states(model, [prompt_ids])[0]
@@ -36,15 +48,31 @@ def run_pytorch_ref(fit_dir: str, fit_tag: str, dense_name: str, prompt_ids: lis
 
 
 def main() -> None:
+    default_model_dir = Path(
+        os.environ.get(
+            "INKLING_MODEL_DIR",
+            os.environ.get("INKLING_WEIGHTS_DIRECTORY_HERE", str(Path.cwd() / "models" / "Inkling-2-Mini")),
+        )
+    )
+    default_cut_cache = Path(os.environ.get("INKLING_CUT_CACHE", str(Path.cwd() / "cut-cache")))
+    default_fit_dir = default_cut_cache / "bw-fits"
+
     ap = argparse.ArgumentParser()
-    ap.add_argument("--fit-dir", default="/mnt/nvme-corpus/inkling-runtime/cut-cache/bw-fits")
+    ap.add_argument("--model-dir", type=Path, default=default_model_dir)
+    ap.add_argument("--cut-cache", type=Path, default=default_cut_cache)
+    ap.add_argument("--fit-dir", default=str(default_fit_dir))
     ap.add_argument("--fit-tag", default="v945-bw-kkt")
-    ap.add_argument("--dense-file", default="/mnt/nvme-corpus/inkling-runtime/cut-cache/bw-fits/dense.fit-attn-b5c64-out-b5c64.safetensors")
+    ap.add_argument("--dense-file", default=str(default_fit_dir / "dense.fit-attn-b5c64-out-b5c64.safetensors"))
     ap.add_argument("--dense-name", default="attn-b5c64-out-b5c64")
+    ap.add_argument(
+        "--held-raw",
+        type=Path,
+        default=Path(os.environ.get("INKLING_HELD_RAW_IDS", str(Path.cwd() / "test-text" / "held-v1" / "raw.whole.ids"))),
+    )
     ap.add_argument("--prompt-len", type=int, default=32)
     args = ap.parse_args()
 
-    held_raw = Path("/mnt/nvme-corpus/inkling-runtime/test-text/held-v1/raw.whole.ids")
+    held_raw = args.held_raw
     prompt_ids = [int(x) for x in held_raw.read_text().splitlines()[0].split()[: args.prompt_len]]
     csv_ids = ",".join(str(x) for x in prompt_ids)
     bin_path = Path(__file__).resolve().parent / "inkling_hip"
@@ -76,11 +104,11 @@ def main() -> None:
     # Copy trellis tables into fit_dir symlinks if not already present so cut.trellis finds them
     for b in (2, 3, 4, 5):
         dst = Path(args.fit_dir) / f"trellis-table-{b}bit.safetensors"
-        src = Path("/mnt/nvme-corpus/inkling-runtime/cut-cache") / f"trellis-table-{b}bit.safetensors"
+        src = args.cut_cache / f"trellis-table-{b}bit.safetensors"
         if not dst.exists() and src.exists():
             dst.symlink_to(src)
 
-    ref = run_pytorch_ref(args.fit_dir, args.fit_tag, args.dense_name, prompt_ids)
+    ref = run_pytorch_ref(args.fit_dir, args.fit_tag, args.dense_name, prompt_ids, model_dir=args.model_dir)
     for kv in ("bf16", "q8"):
         d = np.abs(ref - hip_logits[kv])
         pr = torch.softmax(torch.from_numpy(ref).double(), dim=-1)

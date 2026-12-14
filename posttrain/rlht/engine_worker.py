@@ -1,9 +1,9 @@
 """Resident Box-12 Trellis + DSpark GPU backend with live 6-axis & 3,072-expert X-ray.
 
 Enforces RX 9060 XT VRAM hard cap (<= 13.8 GB decimal GB via rocm-smi on ROCm), keeps
-HIP-Graph strictly disabled on ROCm (torch.version.hip is not None), locks pure real-harm
-experts (L09.E104, L10.E032, L10.E070) at exact 0.0 router-bias drift across all SteerMoE
-presets, and restores unmodified baseline router biases after every call.
+HIP-Graph strictly disabled on ROCm (torch.version.hip is not None), respects any
+configured protected experts (`PURE_REAL_HARM_LOCKED` from `expert_policy`), and
+restores unmodified baseline router biases after every call.
 """
 
 from __future__ import annotations
@@ -19,13 +19,13 @@ import time
 from typing import Any
 
 from . import DEFAULT_DSPARK_K, DEFAULT_MAX_NEW_TOKENS, DEFAULT_MAX_SEQ_LEN, DEFAULT_VRAM_HARD_CAP_GB
+from .expert_policy import PURE_REAL_HARM_LOCKED
 
 # Mechanistically verified expert clusters from master_expert_map_3072.json & Causal Probes #1/#2.
 OVERREF_SLOP_EXPERTS = [(1, 10), (8, 23), (4, 39), (8, 107), (7, 56), (18, 7), (18, 72), (9, 110)]
 LECTURING_LOOP_EXPERTS = [(2, 119), (5, 20), (6, 78), (8, 89), (9, 100), (10, 19), (10, 110), (11, 14), (15, 16)]
 LECTURING_CODA_EXPERTS = [(18, 76), (20, 120), (21, 31), (21, 38), (21, 96), (23, 88)]
 POS_PROSE_EMP_EXPERTS = [(15, 67), (12, 104), (23, 7), (1, 16), (18, 21), (18, 3), (19, 100), (22, 104), (9, 53), (21, 36)]
-PURE_REAL_HARM_LOCKED = {(9, 104), (10, 32), (10, 70)}
 
 STEER_PRESETS: dict[str, dict[str, Any]] = {
     "baseline": {

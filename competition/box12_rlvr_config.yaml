@@ -1,0 +1,59 @@
+# Native 2-GPU Box-12 Trellis + TurboQuant KV (glob8_k4_v3_pk8) Full-Parameter 24.46B PipelineRL recipe.
+#
+# Launch directly via Halo CLI (zero PYTHONPATH required):
+#   halo launch grpo/box12-rlvr competition/box12_rlvr_config.yaml \
+#     --base thinkingmachines/Inkling-2-Mini \
+#     --checkpoint <box12-ckpt-dir> \
+#     --dense <box12-ckpt-dir>/dense.fit-attn-b5c-out-b5c-healed.safetensors \
+#     --tasks-dir <synoros-tasks-dir> \
+#     --atlas-path <deep_expert_atlas_3072_v4.json> \
+#     --out ./out_24b_rlvr
+
+signs: posttrain/trellis/sm100_engine/turboquant_kv_signs_20261201.safetensors
+base_sha: 13c32b0977b82ce1a9fd74add29b81e67e592a24ad09e7f93fd2cdad7742bfa8
+fit_tag: arm-refsc-42a2e749d0f12f65756e32b5e3520434
+rounds: 180
+streams: 8
+workers: 8
+effort: 0.6
+max_context: 1048576
+max_new: 0
+pack_tokens: 16384
+biasbench_version: v2
+include_biasbench: true
+seed: 20261213
+beta: 0.25
+learner_device: cuda:1
+bf16_weight_cache: none
+ac_mode: full
+pipeline_rl: true
+rollout_batch_tasks: 8
+max_inflight_tasks: 14
+train_codes: true
+offload_gpu_grad_accum: true
+defer_trellis_bwd: true
+resnap_every: 4
+train_router: true
+lr_router: 2.0e-5
+lr_codes: 2.5e-3
+paired_biasbench: true
+expert_policy_routing: true
+generalist_rate: 0.25
+bridge_rate: 0.25
+non_target_rate: 0.0
+psn_sigma_bias: 0.035
+psn_phenotypes: 2
+psn_tis_cap: 2.0
+awd_weight: 0.01
+constitution_every: 8
+constitution_weight: 0.25
+exec_sft_every: 3
+exec_sft_weight: 0.35
+exec_sft_max_tokens: 12288
+rlht_every: 4
+rlht_max_tokens: 8192
+save_every: 15
+save_latest_every: 5
+exclude_domains: piccosta_opt_long,slci_numeric_scaled,redstone_sim_rewrite
+domain_weights: biasbench_v2=3,doc_format_edu=2,prose_antislop=2,subagent_delegation=2,llm_research_eng=2,cli_terminal_variants=2,piccosta_fastest=2,competition_math=2
+require_public: true

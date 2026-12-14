@@ -27,6 +27,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 from contextlib import nullcontext
@@ -35,19 +36,23 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-import torch
-import torch.distributed as dist
-import torch.nn as nn
+_TRELLIS_ROOT = Path(__file__).resolve().parents[1]
+if str(_TRELLIS_ROOT) not in sys.path:
+    sys.path.insert(0, str(_TRELLIS_ROOT))
 
-from heal.cpu_offload import AsyncHostTrellisOptimizer
-from heal.distill import DEFAULT_CHUNK, capped_log_probs, distillation_loss, fused_live_eval_chunk, position_losses
-from heal.pack_shards import DEFAULT_KINDS, DOC_END_SENTINEL, IGNORED_LABEL, PAD_SENTINEL
-from heal.recipe import build_role_weight_table, build_text_weight_table, compute_packed_text_weights
-from heal.standalone_model import LONG_SEQ_THRESHOLD, PackedBatchMeta, StageEMA, StandaloneInklingStage
-from heal.turboquant_kv import TurboQuantKVConfig
-from heal.windows import PackedWindows
-from reference.config import TextConfig, parse_text_config_bytes
-from reference.model import CHECKPOINT_FILE
+import torch  # noqa: E402
+import torch.distributed as dist  # noqa: E402
+import torch.nn as nn  # noqa: E402
+
+from heal.cpu_offload import AsyncHostTrellisOptimizer  # noqa: E402
+from heal.distill import DEFAULT_CHUNK, capped_log_probs, distillation_loss, fused_live_eval_chunk, position_losses  # noqa: E402
+from heal.pack_shards import DEFAULT_KINDS, DOC_END_SENTINEL, IGNORED_LABEL, PAD_SENTINEL  # noqa: E402
+from heal.recipe import build_role_weight_table, build_text_weight_table, compute_packed_text_weights  # noqa: E402
+from heal.standalone_model import LONG_SEQ_THRESHOLD, PackedBatchMeta, StageEMA, StandaloneInklingStage  # noqa: E402
+from heal.turboquant_kv import TurboQuantKVConfig  # noqa: E402
+from heal.windows import PackedWindows  # noqa: E402
+from reference.config import TextConfig, parse_text_config_bytes  # noqa: E402
+from reference.model import CHECKPOINT_FILE  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -2499,7 +2504,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--pp-schedule",
         choices=("auto", "ts-1f1b", "gpipe"),
         default="auto",
-        help="PP=2 schedule: 'ts-1f1b' (default on 16K: 1.5x/1.0x live mbs, ~91% eff) or 'gpipe' (required for 1M CPU-AC)",
+        help="PP=2 schedule: 'ts-1f1b' (default on 16K: 1.5x/1.0x live mbs, ~91%% eff) or 'gpipe' (required for 1M CPU-AC)",
     )
     ap.add_argument("--wave-size", type=int, default=2, help="Microbatches pipelined per PP=2 GPipe wave (1 for 1M, 2-4 for 16K)")
     ap.add_argument("--grad-accum", type=int, default=16)
@@ -2541,7 +2546,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--fp8",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Deprecated alias for --fp8-student-moe (Teacher/Attn/Router/200K Distill remain 100% exact BF16)",
+        help="Deprecated alias for --fp8-student-moe (Teacher/Attn/Router/200K Distill remain 100%% exact BF16)",
     )
     ap.add_argument("--fp8-weight-cache", choices=("auto", "all", "loop", "none"), default="auto")
     ap.add_argument(

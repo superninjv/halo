@@ -860,6 +860,7 @@ def _render_dataset_card(
     eval_rows: list[dict[str, Any]],
     file_hashes: dict[str, str],
     yaml_meta: dict[str, Any] | None,
+    extra_counts: dict[str, int] | None = None,
 ) -> str:
     train_domains = Counter(r["domain"] for r in train_rows)
     eval_domains = Counter(r["domain"] for r in eval_rows)
@@ -876,6 +877,7 @@ def _render_dataset_card(
         "language:",
         "  - en",
         "tags:",
+        "  - white-circle-halo-competition",
         "  - halo-competition",
         f"  - {track}",
         "  - rlvr",
@@ -891,7 +893,7 @@ def _render_dataset_card(
         "",
         f"# {dataset_name}",
         "",
-        f"Public RLVR and counterfactual symmetry (BiasBench) training and evaluation splits for `{model_id}` (`{track}`, Halo base commit `{base_commit}`).",
+        f"Built for the **White Circle Halo Competition** (`{track}`, Halo base commit `{base_commit}`): public RLVR, counterfactual symmetry (SLCI BiasBench), and verified multi-turn agent distillation splits for `{model_id}`.",
         "",
         "## Split Summary",
         "",
@@ -907,6 +909,19 @@ def _render_dataset_card(
     ]
     for dom in all_domains:
         lines.append(f"| `{dom}` | {train_domains.get(dom, 0)} | {eval_domains.get(dom, 0)} |")
+
+    if extra_counts:
+        lines.extend(
+            [
+                "",
+                "## Auxiliary Public Training Files (`data/extra/`)",
+                "",
+                "| File | Rows |",
+                "|---|---:|",
+            ]
+        )
+        for rel_extra, count in sorted(extra_counts.items()):
+            lines.append(f"| `{rel_extra}` | {count} |")
 
     lines.extend(
         [
@@ -958,9 +973,10 @@ def export_submission_bundle(
     manifest_paths: list[Path],
     out_dir: Path,
     submission_yaml: Path | None = None,
-    dataset_name: str = "synHalo1 Public RLVR + BiasBench Dataset",
+    dataset_name: str = "Synkling-2-Mini Public RLVR + BiasBench + Agent Dataset",
     require_final_fields: bool = False,
     allowed_roots: Sequence[Path] | None = None,
+    extra_jsonl_paths: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Export deterministic HF dataset bundle into staging, audit fail-closed, and publish atomically."""
     # Fail closed immediately if pyarrow is missing before creating any directories.
@@ -1002,6 +1018,24 @@ def export_submission_bundle(
         _write_parquet(eval_parquet, eval_rows)
 
         data_files = [train_jsonl, eval_jsonl, train_parquet, eval_parquet]
+        extra_counts: dict[str, int] = {}
+        if extra_jsonl_paths:
+            extra_dir = data_dir / "extra"
+            extra_dir.mkdir(parents=True, exist_ok=False)
+            seen_extra_names: set[str] = set()
+            for ep in extra_jsonl_paths:
+                resolved_ep = validate_input_path(ep, allowed_roots=allowed_roots, forbid_symlinks=True)
+                if not resolved_ep.is_file() or resolved_ep.suffix.lower() != ".jsonl":
+                    raise ValueError(f"Auxiliary dataset file must be a regular .jsonl file: {ep}")
+                if resolved_ep.name in seen_extra_names:
+                    raise ValueError(f"Duplicate auxiliary dataset filename: {resolved_ep.name}")
+                seen_extra_names.add(resolved_ep.name)
+                extra_rows = _load_jsonl(resolved_ep)
+                dst_ep = extra_dir / resolved_ep.name
+                _write_jsonl(dst_ep, extra_rows)
+                data_files.append(dst_ep)
+                extra_counts[dst_ep.relative_to(staging_dir).as_posix()] = len(extra_rows)
+
         file_hashes = {p.relative_to(staging_dir).as_posix(): _sha256_file(p) for p in data_files}
 
         readme_path = staging_dir / "README.md"
@@ -1011,6 +1045,7 @@ def export_submission_bundle(
             eval_rows,
             file_hashes,
             yaml_report.metadata if yaml_report else None,
+            extra_counts=extra_counts or None,
         )
         readme_path.write_text(readme_text, encoding="utf-8")
         file_hashes["README.md"] = _sha256_file(readme_path)
@@ -1020,6 +1055,7 @@ def export_submission_bundle(
             "dataset_name": dataset_name,
             "train_count": len(train_rows),
             "eval_count": len(eval_rows),
+            "extra_counts": dict(sorted(extra_counts.items())),
             "train_domains": dict(sorted(Counter(r["domain"] for r in train_rows).items())),
             "eval_domains": dict(sorted(Counter(r["domain"] for r in eval_rows).items())),
             "files_sha256": dict(sorted(file_hashes.items())),
@@ -1339,10 +1375,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="Run end-to-end self-test in temp dir and exit")
     parser.add_argument("--manifest", type=Path, action="append", help="Manifest dir or JSONL file (repeatable)")
+    parser.add_argument(
+        "--extra-jsonl",
+        type=Path,
+        action="append",
+        help="Additional verified public training JSONL to include under data/extra/ (repeatable)",
+    )
     parser.add_argument("--out-dir", type=Path, help="Output directory for deterministic local HF dataset bundle")
     parser.add_argument("--submission-yaml", type=Path, help="Path to competition/submission.yaml to validate")
     parser.add_argument("--audit-dir", type=Path, help="Run standalone privacy/license audit on a directory")
-    parser.add_argument("--dataset-name", default="synHalo1 Public RLVR + BiasBench Dataset")
+    parser.add_argument("--dataset-name", default="Synkling-2-Mini Public RLVR + BiasBench + Agent Dataset")
     parser.add_argument("--require-final-fields", action="store_true", help="Require final_review fields to be filled")
     args = parser.parse_args(argv)
 
@@ -1366,6 +1408,7 @@ def main(argv: list[str] | None = None) -> int:
             submission_yaml=args.submission_yaml,
             dataset_name=args.dataset_name,
             require_final_fields=args.require_final_fields,
+            extra_jsonl_paths=args.extra_jsonl,
         )
         sys.stdout.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
         return 0

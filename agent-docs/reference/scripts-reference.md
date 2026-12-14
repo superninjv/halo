@@ -53,10 +53,12 @@ Which parallelism axes each trainer takes: [Trainer compatibility](trainer-archi
 | `scripts/training/grpo/online.py` | [Online GRPO](../training-methods/grpo/online.md) scored by the config's reward terms; [online SDPG](../training-methods/distillation/online-sdpg.md) with `--use_sdpg=true` |
 | `scripts/training/grpo/offline.py` | [Offline GRPO](../training-methods/grpo/offline.md) on pre-scored completions |
 | `scripts/training/grpo/environmental.py` | [Async GRPO with Environments](../training-methods/async-grpo/README.md); `environment_type` picks the [environment](../training-methods/async-grpo/environments/README.md#registry) |
+| `scripts/training/grpo/box12_rlvr.py` | Full-parameter `24.46B` Box-12 on-quant PipelineRL + paired BiasBench + expert-policy RLVR (`competition/box12_rlvr_config.yaml`) |
 | `scripts/training/classification.py` | [Sequence classification](../training-methods/classification.md), multi-class or multi-label |
 | `scripts/training/embedding.py` | [Embedding fine-tuning](../training-methods/embedding.md) with SBERT losses |
 | `scripts/training/distillation/teacher_distill.py` | [Teacher distillation](../training-methods/distillation/teacher-distillation.md), off-policy, text or VLM |
 | `scripts/training/distillation/self_distill.py` | [Self-distillation](../training-methods/distillation/self-distillation.md): offline privileged-context SDPG, text or VLM |
+| `scripts/training/distillation/box12_heal.py` | Full-parameter Box-12 QAH distillation healing with pinned T3 sculptor teacher and TurboQuant KV (`competition/box12_heal_config.yaml`) |
 
 ## Inference & generation scripts
 
@@ -313,6 +315,17 @@ torchrun --nproc_per_node=8 tests/gpu/profiling/benchmark_smpo_ep.py --ep 8 --cp
 |--------|-------------|
 | `scripts/docs/check_links.py` | The docs link gate (`scripts/docs/check_links.sh`, `make docs`): every relative link, heading anchor and code reference in the given markdown files or directories (default: `agent-docs`, `human-docs`, `skills` and the root markdown) must resolve, no heading carries a `{#id}` attribute, and a page under `agent-docs/` or `human-docs/` holds no raw HTML tag; exits 1 naming each one that fails |
 | `scripts/docs/figure_manifest.sh` | The stale-figure gate: `write` (run by `make diagrams`) records the SHA-256 of every figure under `agent-docs/assets/` and of what it is rendered from in `agent-docs/assets/figures.sha256`; `check` (`make docs`, the docs workflow) exits 1 naming each file changed since, or a page never rendered |
+
+## Synkling 2 Mini pipeline scripts
+
+| Script | Description |
+|--------|-------------|
+| `scripts/synkling/surgery.py` | Mechanistic interpretability atlas (`3,072` experts), continuous-BF16 T3 (`Loop50_Coda100_wo_ud`) sculptor basis, Box-12 excision, and `BAD_19` Base router-graft inspection |
+| `scripts/synkling/quant.py` | Continuous-BF16 T3 sculpted MasterQuant Box-12 Trellis + 5-bit `b5c` quantization (`competition/box12_quant_config.yaml`) and packed shard creation |
+| `scripts/synkling/heal.py` | Full-parameter Box-12 QAH healing runner supporting PyTorch `standalone_train`, C++20/CUDA `sm_100a` engine (`--backend sm100 --host-check`), and disk-teacher precomputation |
+| `scripts/synkling/eval.py` | Self-contained Box-12 and official Base evaluation harness (uncapped 1M context, BiasBench controls, external SynRL tasks) |
+| `scripts/synkling/audit.py` | Fail-closed competition submission privacy, hardcoded-path, parquet, SHA256SUMS, and YAML schema auditor (`--self-test`) |
+| `scripts/synkling/tables.py` | Audited benchmark, cost, and live NVML-energy table compiler reading strictly measured on-disk artifacts |
 
 ## Related pages
 

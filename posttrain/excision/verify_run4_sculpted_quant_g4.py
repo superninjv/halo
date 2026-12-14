@@ -38,10 +38,11 @@ from typing import Any
 import torch
 from transformers import AutoTokenizer
 
-for _cand in ("/content/inkling-runtime", "/home/jack/projects/inkling-runtime"):
-    if Path(_cand).is_dir() and _cand not in sys.path:
+_EXCISION_DIR = Path(__file__).resolve().parent
+for _cand in ("/content/inkling-runtime", os.environ.get("INKLING_RUNTIME_DIR", ""), str(_EXCISION_DIR.parent / "trellis")):
+    if _cand and Path(_cand).is_dir() and _cand not in sys.path:
         sys.path.insert(0, _cand)
-for _cand in ("/content/interp", "/home/jack/projects/halocompetition/halo-private/posttrain/excision"):
+for _cand in ("/content/interp", str(_EXCISION_DIR)):
     if Path(_cand).is_dir() and _cand not in sys.path:
         sys.path.insert(0, _cand)
 

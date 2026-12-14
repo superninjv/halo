@@ -44,7 +44,9 @@ from huggingface_hub import HfApi, Volume, run_job
 
 os.umask(0o077)
 
-DEFAULT_SECRETS_FILE = Path("/home/jack/Secretsss")
+DEFAULT_SECRETS_FILE: Path | None = (
+    Path(os.environ["SECRETS_FILE"]) if os.environ.get("SECRETS_FILE") else None
+)
 PINNED_VLLM_IMAGE = (
     "vllm/vllm-openai@sha256:c2dc759f5984f69c1e2418c6af7c26eb756f5ed2a8934c768ae1253645d1449e"
 )
@@ -1594,10 +1596,12 @@ if __name__ == "__main__":
 ''').lstrip()
 
 
-def _load_hf_token(secrets_file: Path) -> str:
+def _load_hf_token(secrets_file: Path | None = DEFAULT_SECRETS_FILE) -> str:
     env_tok = os.environ.get("HF_TOKEN", "").strip()
     if env_tok:
         return env_tok
+    if secrets_file is None:
+        raise RuntimeError("HuggingFace token not set in env HF_TOKEN and no --secrets-file / SECRETS_FILE provided")
     fd = os.open(str(secrets_file), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         raw = os.fdopen(fd, "r", encoding="utf-8", errors="ignore").read()

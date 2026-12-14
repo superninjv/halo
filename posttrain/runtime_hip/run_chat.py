@@ -3,28 +3,31 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 from pathlib import Path
 
 import jinja2
 from tokenizers import Tokenizer
 
-MODEL_DIR = Path("/mnt/nvme-corpus/models/Inkling-2-Mini")
+MODEL_DIR = Path(os.environ.get("INKLING_MODEL_DIR", str(Path.cwd() / "models" / "Inkling-2-Mini")))
+DEFAULT_CUT_CACHE = Path(os.environ.get("INKLING_CUT_CACHE", str(Path.cwd() / "cut-cache")))
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("prompt", help="User prompt text")
-    ap.add_argument("--fit-dir", default="/mnt/nvme-corpus/inkling-runtime/cut-cache/bw-fits")
+    ap.add_argument("--model-dir", type=Path, default=MODEL_DIR)
+    ap.add_argument("--fit-dir", default=str(DEFAULT_CUT_CACHE / "bw-fits"))
     ap.add_argument("--fit-tag", default="v945-bw-kkt")
-    ap.add_argument("--dense-file", default="/mnt/nvme-corpus/inkling-runtime/cut-cache/dense.fit-attn-b6-out-b6.safetensors")
+    ap.add_argument("--dense-file", default=str(DEFAULT_CUT_CACHE / "dense.fit-attn-b6-out-b6.safetensors"))
     ap.add_argument("--kv-dtype", default="q8", choices=("q8", "bf16"))
     ap.add_argument("--vram-reserve-mb", type=int, default=1536)
     ap.add_argument("--gen", type=int, default=256)
     ap.add_argument("--effort", default="medium")
     args = ap.parse_args()
 
-    tok = Tokenizer.from_file(str(MODEL_DIR / "tokenizer.json"))
+    tok = Tokenizer.from_file(str(args.model_dir / "tokenizer.json"))
     effort_val = {"none": "0", "minimal": "0.1", "low": "0.2", "medium": "0.7", "high": "0.9", "xhigh": "0.99", "max": "0.99"}.get(args.effort, args.effort)
     rendered = (
         f"<|message_system|><|content_text|>Thinking effort level: {effort_val}<|end_message|>"

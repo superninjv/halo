@@ -501,7 +501,7 @@ def main() -> int:
     ap.add_argument(
         "--filter-clean",
         action="store_true",
-        help="drop broken tool-call (200049), mid-thinking length truncations (no 200004), and >15% 32-gram repeat loops",
+        help="drop broken tool-call (200049), mid-thinking length truncations (no 200004), and >15%% 32-gram repeat loops",
     )
     ap.add_argument("--no-split-overlong", action="store_true", help="refuse/truncate instead of splitting docs > seq_len")
     ap.add_argument("--no-shuffle", action="store_true", help="keep pack order deterministic without shuffle")

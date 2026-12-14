@@ -275,8 +275,13 @@ def _grade_humaneval_isolated(answer_text: str, prompt: str, test_code: str, ent
         return False, "empty_final"
     code = _extract_python_code(answer_text)
     # Handle either full function definition or indented body continuation.
-    if re.search(rf"\bdef\s+{re.escape(entry_point)}\s*\(", code):
-        program = prompt + "\n\n" + code + "\n\n" + test_code + f"\n\ncheck({entry_point})\nprint('HE_PASS')\n"
+    # If candidate includes `def <entry_point>(`, keep only imports/helpers preceding
+    # the prompt's own `def <entry_point>(` so prompts without a docstring never cause IndentationError.
+    m_cand = re.search(rf"^\s*def\s+{re.escape(entry_point)}\s*\(", code, flags=re.MULTILINE)
+    if m_cand:
+        m_prompt = re.search(rf"^\s*def\s+{re.escape(entry_point)}\s*\(", prompt, flags=re.MULTILINE)
+        prefix = prompt[: m_prompt.start()] if m_prompt else ""
+        program = prefix + "\n\n" + code + "\n\n" + test_code + f"\n\ncheck({entry_point})\nprint('HE_PASS')\n"
     else:
         body = "\n".join(("    " + ln if ln.strip() and not ln.startswith((" ", "\t")) else ln) for ln in code.splitlines())
         program = prompt + "\n" + body + "\n\n" + test_code + f"\n\ncheck({entry_point})\nprint('HE_PASS')\n"

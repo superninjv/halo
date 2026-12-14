@@ -557,11 +557,13 @@ _PROCESS_BRIDGES: dict[tuple[int, str, int, str, str, str], BasetenRemoteBridge]
 
 def get_process_baseten_bridge() -> BasetenRemoteBridge:
     """Return one warm :class:`BasetenRemoteBridge` per worker process."""
-    image = os.environ.get("HALO_BASETEN_IMAGE", "baseten/base-image:latest").strip() or "baseten/base-image:latest"
-    cpu = int(os.environ.get("HALO_BASETEN_CPU", "2"))
-    idle_ttl = os.environ.get("HALO_BASETEN_IDLE_TTL", "5m").strip() or "5m"
-    api_url = os.environ.get("HALO_BASETEN_API_URL", BASETEN_API_URL).strip() or BASETEN_API_URL
-    bootstrap_cmd = os.environ.get("HALO_BASETEN_BOOTSTRAP_CMD", "").strip()
+    from halo.env import env_int, env_str
+
+    image = (env_str("HALO_BASETEN_IMAGE", "baseten/base-image:latest") or "").strip() or "baseten/base-image:latest"
+    cpu = env_int("HALO_BASETEN_CPU", 2)
+    idle_ttl = (env_str("HALO_BASETEN_IDLE_TTL", "5m") or "").strip() or "5m"
+    api_url = (env_str("HALO_BASETEN_API_URL", BASETEN_API_URL) or "").strip() or BASETEN_API_URL
+    bootstrap_cmd = (env_str("HALO_BASETEN_BOOTSTRAP_CMD", "") or "").strip()
     key = (os.getpid(), image, cpu, idle_ttl, api_url, bootstrap_cmd)
     with _BRIDGES_LOCK:
         bridge = _PROCESS_BRIDGES.get(key)

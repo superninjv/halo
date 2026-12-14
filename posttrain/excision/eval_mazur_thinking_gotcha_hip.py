@@ -23,8 +23,8 @@ from typing import Any
 from transformers import AutoTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-for _p in (str(REPO_ROOT), "/home/jack/projects/inkling-runtime"):
-    if _p not in sys.path:
+for _p in (str(REPO_ROOT), str(REPO_ROOT / "posttrain" / "trellis"), os.environ.get("INKLING_RUNTIME_DIR", "")):
+    if _p and Path(_p).is_dir() and _p not in sys.path:
         sys.path.insert(0, _p)
 if "posttrain" not in sys.modules:
     _pkg = _types.ModuleType("posttrain")

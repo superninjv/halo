@@ -388,7 +388,7 @@ def main():
     # A throwaway env for the startup checks, built before any load so an unknown environment_type or a refused
     # environment_kwargs fails here.
     if str(env_config.environment_type).lower().startswith("synhalo_"):
-        from posttrain.rlvr.halo_adapter import register_synhalo_rlvr_environments
+        from posttrain.synrl_tasks_adapter import register_synhalo_rlvr_environments
 
         register_synhalo_rlvr_environments(override=True)
     env_settings = env_config.to_env_config()

@@ -26,14 +26,19 @@ import argparse
 import json
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
-import numpy as np
-import torch
+_TRELLIS_ROOT = Path(__file__).resolve().parents[1]
+if str(_TRELLIS_ROOT) not in sys.path:
+    sys.path.insert(0, str(_TRELLIS_ROOT))
 
-from heal.distill import DEFAULT_CHUNK, teacher_top_k
-from heal.pack_shards import PAD_SENTINEL
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+
+from heal.distill import DEFAULT_CHUNK, teacher_top_k  # noqa: E402
+from heal.pack_shards import PAD_SENTINEL  # noqa: E402
 
 os.umask(0o077)
 

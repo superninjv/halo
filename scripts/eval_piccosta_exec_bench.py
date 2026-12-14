@@ -1041,9 +1041,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--host", default=os.environ.get("INKLING_SERVE_HOST", DEFAULT_HOST))
     parser.add_argument("--port", type=int, default=int(os.environ.get("INKLING_SERVE_PORT", str(DEFAULT_PORT))))
-    parser.add_argument("--base-dir", type=Path, default=os.environ.get("SGLANG_TRELLIS_BASE_DIR"))
-    parser.add_argument("--ckpt-dir", type=Path, default=os.environ.get("SGLANG_TRELLIS_CKPT_DIR"))
-    parser.add_argument("--tq-signs", type=Path, default=os.environ.get("SGLANG_TRELLIS_TQ_SIGNS"))
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from halo.env import env_str as _env_str  # noqa: PLC0415
+
+    parser.add_argument("--base-dir", type=Path, default=_env_str("SGLANG_TRELLIS_BASE_DIR"))
+    parser.add_argument("--ckpt-dir", type=Path, default=_env_str("SGLANG_TRELLIS_CKPT_DIR"))
+    parser.add_argument("--tq-signs", type=Path, default=_env_str("SGLANG_TRELLIS_TQ_SIGNS"))
     parser.add_argument("--model-id", default=DEFAULT_MODEL_ID)
     parser.add_argument("--api-key", default=os.environ.get("INKLING_LOCAL_KEY", DEFAULT_API_KEY))
     parser.add_argument("--kv-mode", choices=("tq", "bf16"), default=DEFAULT_KV_MODE)

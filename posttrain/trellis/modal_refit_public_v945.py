@@ -517,7 +517,7 @@ def run_refit_on_h100(
 
 @app.local_entrypoint()
 def main(
-    data_dir: str = "/home/jack/projects/halocompetition/public_data/public_long1_v3",
+    data_dir: str = os.environ.get("INKLING_DATA_DIR", "public_data/public_long1_v3"),
     dataset_name: str = "public_long1_v3",
     model_revision: str = "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
     stages: str = "all",

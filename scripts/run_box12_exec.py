@@ -10,22 +10,41 @@ import gc
 import hashlib
 import json
 import math
+import os
 import subprocess
+import sys
 import time
 from collections import Counter
 from pathlib import Path
 
-import torch
-from heal.distill import capped_log_probs, distillation_loss
-from heal.standalone_model import PackedBatchMeta, StandaloneInklingStage
-from heal.turboquant_kv import TurboQuantKVConfig
-from rlvr.exec_task import make_case, render
-from safetensors.torch import save_file
-from sglang_trellis.kv_cache import Box12KVCache
-from sglang_trellis.native_backend import NativeBox12Engine, load_box12_wave32_checkpoint
-from transformers import AutoTokenizer
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _SCRIPT_DIR.parent
+for _extra in (_REPO_ROOT, _REPO_ROOT / "posttrain", _REPO_ROOT / "posttrain" / "trellis", _SCRIPT_DIR):
+    _s = str(_extra)
+    if _s not in sys.path:
+        sys.path.insert(0, _s)
+from halo.env import env_str as _env_str  # noqa: E402
 
-from halo.trainers.grpo.objective.advantages import group_relative_advantages
+_SGLANG_TRELLIS_DIR = _env_str("SGLANG_TRELLIS_DIR")
+if _SGLANG_TRELLIS_DIR:
+    _st = str(Path(_SGLANG_TRELLIS_DIR).expanduser().resolve())
+    if _st not in sys.path:
+        sys.path.insert(0, _st)
+if os.environ.get("SYNRL_TASKS_DIR"):
+    _td = Path(os.environ["SYNRL_TASKS_DIR"]).expanduser().resolve()
+    for _cand in (_td / "envs", _td.parent / "envs"):
+        if _cand.is_dir() and str(_cand) not in sys.path:
+            sys.path.insert(0, str(_cand))
+            break
+
+import torch  # noqa: E402
+from heal.distill import capped_log_probs, distillation_loss  # noqa: E402
+from heal.standalone_model import PackedBatchMeta, StandaloneInklingStage  # noqa: E402
+from heal.turboquant_kv import TurboQuantKVConfig  # noqa: E402
+from safetensors.torch import save_file  # noqa: E402
+from transformers import AutoTokenizer  # noqa: E402
+
+from halo.trainers.grpo.objective.advantages import group_relative_advantages  # noqa: E402
 
 # Packed-token and optimizer settings from the 1-G4 Box-12 pilot.
 PACK = 4096
@@ -230,6 +249,8 @@ def emit(path, **event):
 
 
 def sample(engine, tok, case, seed, phase, version, args):
+    from rlvr.exec_task import render  # noqa: PLC0415
+
     prompt = render(tok, case)
     prefix = tok.encode(prompt, add_special_tokens=False)
     eos = tok.convert_tokens_to_ids("<|content_model_end_sampling|>")
@@ -263,6 +284,7 @@ def sample(engine, tok, case, seed, phase, version, args):
 
 
 def probe(engine, tokens):
+    from sglang_trellis.kv_cache import Box12KVCache  # noqa: PLC0415
 
     cache = Box12KVCache(engine.cfg, max_seq_len=len(tokens) + 1, kv_mode="tq", device="cuda")
     return engine.forward_tokens(torch.tensor(tokens, dtype=torch.long), cache, return_all_logits=True).float().cpu()
@@ -299,6 +321,8 @@ def train(args, engine, weights, tok, cases, base_sha):
     )
     base_lrs = [g["lr"] for g in opt.param_groups]
     version = 0
+    from rlvr.exec_task import render  # noqa: PLC0415
+
     for i, case in enumerate(cases):
         prefix, seqs, old, scores = sample(engine, tok, case, args.seed + i, "train", version, args)
         privileged = tok.encode(render(tok, case, hint=True), add_special_tokens=False)
@@ -375,6 +399,9 @@ def main():
         code=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     )
     torch.manual_seed(args.seed)
+    from rlvr.exec_task import make_case, render  # noqa: PLC0415
+    from sglang_trellis.native_backend import NativeBox12Engine, load_box12_wave32_checkpoint  # noqa: PLC0415
+
     tok = AutoTokenizer.from_pretrained(args.base, local_files_only=True)
     training = [make_case(i, evaluation=False, workload=args.workload) for i in range(args.rounds)]
     evaluation = [make_case(i, evaluation=True) for i in range(args.eval_cases)]

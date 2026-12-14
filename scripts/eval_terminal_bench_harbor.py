@@ -558,19 +558,25 @@ def _parse_job_summaries(job_summaries: list[dict[str, Any]]) -> dict[str, Any] 
                 "mean_reward": round(float(ev_mean or 0.0), 6),
             }
 
-        progress_sum = (
-            int(stats.get("n_completed_trials") or 0)
-            + int(stats.get("n_errored_trials") or 0)
-            + int(stats.get("n_running_trials") or 0)
-            + int(stats.get("n_pending_trials") or 0)
-            + int(stats.get("n_cancelled_trials") or 0)
-        )
-        job_trials = max(
-            int(job.get("n_total_trials") or 0),
-            int(stats.get("n_trials") or 0),
-            eval_trials_sum,
-            progress_sum,
-        )
+        # Harbor 0.28 increments `n_completed_trials` for every finished trial, INCLUDING errored
+        # and cancelled ones, whereas `evals[*].n_trials` counts only trials with valid rewards.
+        # Therefore prefer explicit `n_total_trials` -> `stats.n_trials` -> `progress_total`
+        # (`completed + running + pending`) -> `eval_trials_sum` (never letting reward-only
+        # `eval_trials_sum` shrink the denominator when errors occurred).
+        n_completed = int(stats.get("n_completed_trials") or 0)
+        n_running = int(stats.get("n_running_trials") or 0)
+        n_pending = int(stats.get("n_pending_trials") or 0)
+        progress_total = n_completed + n_running + n_pending
+        explicit_total = int(job.get("n_total_trials") or 0)
+        stats_trials = int(stats.get("n_trials") or 0)
+        if explicit_total > 0:
+            job_trials = explicit_total
+        elif stats_trials > 0:
+            job_trials = stats_trials
+        elif progress_total > 0:
+            job_trials = progress_total
+        else:
+            job_trials = eval_trials_sum
         job_errors = max(
             int(stats.get("n_errors") or 0),
             int(stats.get("n_errored_trials") or 0),
@@ -586,8 +592,26 @@ def _parse_job_summaries(job_summaries: list[dict[str, Any]]) -> dict[str, Any] 
         return None
     resolve_rate = total_resolved / total_trials
     mean_reward = (weighted_reward_sum / weighted_reward_denom) if weighted_reward_denom > 0 else resolve_rate
+    incomplete_trials = progress["n_running_trials"] + progress["n_pending_trials"]
+    # Fail closed: require at least one trial, zero running/pending, and n_completed_trials >= total_trials
+    # (when progress counters are present) or all eval trials accounted for when progress counters are absent.
+    has_progress_fields = any(
+        k in (j.get("stats") or {})
+        for j in job_summaries
+        for k in ("n_completed_trials", "n_running_trials", "n_pending_trials")
+    )
+    if has_progress_fields:
+        is_complete = (
+            total_trials > 0
+            and incomplete_trials == 0
+            and progress["n_completed_trials"] >= total_trials
+        )
+    else:
+        is_complete = total_trials > 0 and eval_trials_sum >= total_trials
     return {
         "source": "job_result_json",
+        "complete": is_complete,
+        "headline_valid": is_complete,
         "total": total_trials,
         "resolved": int(total_resolved),
         "resolve_rate": round(resolve_rate, 6),
@@ -666,10 +690,13 @@ def parse_harbor_results(jobs_dir: Path) -> dict[str, Any]:
         output_tokens = sum(t["output_tokens"] for t in trials)
         wall_s = round(sum(t["wall_s"] for t in trials), 3)
 
-        # Reconcile against aggregate job metadata so a partial trial tree never overrides a complete job summary.
-        if job_agg is not None and total < job_agg["total"]:
+        # Reconcile against aggregate job metadata whenever per-trial file count disagrees with
+        # the job's authoritative total (either missing trial files OR stray extra trial files).
+        if job_agg is not None and total != job_agg["total"]:
             reconciled = dict(job_agg)
             reconciled["source"] = "job_result_json_reconciled"
+            reconciled["complete"] = False
+            reconciled["headline_valid"] = False
             reconciled["tasks"] = trials
             reconciled["valid_reward_count"] = valid_rewards
             reconciled["invalid_reward_count"] = total - valid_rewards
@@ -678,14 +705,18 @@ def parse_harbor_results(jobs_dir: Path) -> dict[str, Any]:
                 "trial_files_found": total,
                 "job_total_trials": job_agg["total"],
                 "warning": (
-                    f"Partial trial tree ({total} trial result.json files < {job_agg['total']} job trials); "
-                    "using complete job summary for headline metrics."
+                    f"Trial file count mismatch ({total} trial result.json files != {job_agg['total']} job trials); "
+                    "marked headline_valid=False."
                 ),
             }
             return reconciled
 
+        # Without aggregate job metadata we cannot prove all dataset trials ran — fail closed for headlines.
+        job_complete = bool(job_agg.get("complete", False)) if job_agg is not None else False
         out: dict[str, Any] = {
             "source": "per_trial_result_json",
+            "complete": job_complete,
+            "headline_valid": job_complete,
             "total": total,
             "resolved": resolved,
             "resolve_rate": round(resolved / total, 6),
@@ -716,6 +747,8 @@ def parse_harbor_results(jobs_dir: Path) -> dict[str, Any]:
 
     return {
         "source": "empty",
+        "complete": False,
+        "headline_valid": False,
         "total": 0,
         "resolved": 0,
         "resolve_rate": 0.0,
@@ -764,17 +797,27 @@ def compute_before_after(current: dict[str, Any], before: dict[str, Any]) -> dic
 def render_markdown(summary: dict[str, Any]) -> str:
     """Render a compact Markdown report with published baseline and optional Before/After delta."""
     res = summary["results"]
-    base = summary["baseline_comparison"]
+    base = summary.get("baseline_comparison")
+    headline_valid = bool(res.get("headline_valid", False))
     lines = [
         "# Terminal-Bench Harbor Evaluation Summary",
         "",
         f"- Label: `{summary['label']}`",
         f"- Dataset: `{summary['settings']['dataset']}` | Agent: `{summary['settings']['agent']}` | Model: `{summary['settings']['model']}`",
-        f"- Resolve rate: **{res['resolve_rate']:.2%}** ({res['resolved']}/{res['total']}, errors: {res['error_count']})",
-        f"- Vs published Mini-SWE-agent baseline (`{base['baseline_resolve_rate']:.2%}`): **{base['delta_vs_baseline']:+.2%}**",
     ]
+    if not headline_valid:
+        lines.append(
+            f"- **STATUS: INCOMPLETE / INVALID FOR HEADLINE REPORTING** "
+            f"(observed {res['resolved']}/{res['total']}, errors={res['error_count']}, source=`{res.get('source')}`)"
+        )
+        return "\n".join(lines) + "\n"
+    lines.append(f"- Resolve rate: **{res['resolve_rate']:.2%}** ({res['resolved']}/{res['total']}, errors: {res['error_count']})")
+    if base:
+        lines.append(
+            f"- Vs published Mini-SWE-agent baseline (`{base['baseline_resolve_rate']:.2%}`): **{base['delta_vs_baseline']:+.2%}**"
+        )
     comp = summary.get("comparison")
-    if comp:
+    if comp and base:
         lines.extend(
             [
                 "",
@@ -983,6 +1026,100 @@ def run_controls() -> dict[str, Any]:
         )
         parsed_job = parse_harbor_results(root / "jobs_agg")
 
+        # 4b. Regression control: Harbor 0.28 counts errored trials inside n_completed_trials.
+        # 1 solved + 1 failed + 1 errored (n_completed_trials=3, n_errored_trials=1) must yield
+        # total=3 and resolve_rate=1/3, NOT 1/4=0.25.
+        err_job_dir = root / "jobs_err_denom"
+        (err_job_dir / "job_1").mkdir(parents=True, exist_ok=True)
+        (err_job_dir / "job_1" / "result.json").write_text(
+            json.dumps(
+                {
+                    "n_total_trials": 3,
+                    "stats": {
+                        "n_trials": 3,
+                        "n_completed_trials": 3,
+                        "n_errored_trials": 1,
+                        "n_errors": 1,
+                        "n_running_trials": 0,
+                        "n_pending_trials": 0,
+                        "evals": {
+                            "tb": {
+                                "n_trials": 3,
+                                "n_errors": 1,
+                                "metrics": [{"mean": 1.0 / 3.0}],
+                                "reward_stats": {"reward": {"1.0": ["t1"], "0.0": ["t2"]}},
+                            }
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        for tid, rew, exc in (("t1", 1.0, None), ("t2", 0.0, None), ("t3", None, {"exception_type": "TimeoutError"})):
+            tdir = err_job_dir / "job_1" / tid
+            tdir.mkdir(parents=True, exist_ok=True)
+            trec: dict[str, Any] = {"task_name": tid, "trial_name": tid}
+            if rew is not None:
+                trec["verifier_result"] = {"rewards": {"reward": rew}}
+            if exc is not None:
+                trec["exception_info"] = exc
+            (tdir / "result.json").write_text(json.dumps(trec), encoding="utf-8")
+        parsed_err_denom = parse_harbor_results(err_job_dir)
+
+        # 4c. Regression control: without explicit n_total_trials/stats.n_trials, evals.n_trials only
+        # counts valid rewards (2), while n_completed_trials=3 (incl. 1 error) -> must yield total=3 (1/3), NOT 1/2!
+        no_explicit_dir = root / "jobs_no_explicit"
+        (no_explicit_dir / "job_1").mkdir(parents=True, exist_ok=True)
+        (no_explicit_dir / "job_1" / "result.json").write_text(
+            json.dumps(
+                {
+                    "stats": {
+                        "n_completed_trials": 3,
+                        "n_errored_trials": 1,
+                        "n_errors": 1,
+                        "n_running_trials": 0,
+                        "n_pending_trials": 0,
+                        "evals": {
+                            "tb": {
+                                "n_trials": 2,
+                                "n_errors": 0,
+                                "metrics": [{"mean": 0.5}],
+                                "reward_stats": {"reward": {"1.0": ["t1"], "0.0": ["t2"]}},
+                            }
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        parsed_no_explicit = parse_harbor_results(no_explicit_dir)
+
+        # 4d. Regression control: extra stray trial file (4 files > n_total_trials=3) must fail headline_valid.
+        extra_dir = root / "jobs_extra_trials"
+        (extra_dir / "job_1").mkdir(parents=True, exist_ok=True)
+        (extra_dir / "job_1" / "result.json").write_text(
+            json.dumps({"n_total_trials": 3, "stats": {"n_trials": 3, "n_completed_trials": 3, "evals": {}}}),
+            encoding="utf-8",
+        )
+        for tid in ("t1", "t2", "t3", "t4"):
+            td = extra_dir / "job_1" / tid
+            td.mkdir(parents=True, exist_ok=True)
+            (td / "result.json").write_text(json.dumps({"task_name": tid, "verifier_result": {"rewards": {"reward": 1.0}}}), encoding="utf-8")
+        parsed_extra = parse_harbor_results(extra_dir)
+
+        # 4e. Regression controls: 0 completed of 3 expected trials, trial-only (no job agg), and empty dir
+        # must ALL fail closed with headline_valid=False.
+        zero_comp_dir = root / "jobs_zero_comp"
+        (zero_comp_dir / "job_1").mkdir(parents=True, exist_ok=True)
+        (zero_comp_dir / "job_1" / "result.json").write_text(
+            json.dumps({"n_total_trials": 3, "stats": {"n_completed_trials": 0, "n_running_trials": 0, "n_pending_trials": 0}}),
+            encoding="utf-8",
+        )
+        parsed_zero_comp = parse_harbor_results(zero_comp_dir)
+        empty_dir = root / "jobs_empty"
+        empty_dir.mkdir(parents=True, exist_ok=True)
+        parsed_empty = parse_harbor_results(empty_dir)
+
         # 5. Baseline + Before/After delta checks.
         base_cmp = compute_baseline_delta(parsed_trials["resolve_rate"])
         before_doc = {"label": "before", "results": parsed_job}
@@ -999,6 +1136,7 @@ def run_controls() -> dict[str, Any]:
             and parsed_trials["valid_reward_count"] == 3
             and parsed_trials["exception_count"] == 2
             and parsed_trials["resolve_rate"] == 0.5
+            and parsed_trials["headline_valid"] is False
             and parsed_trials["input_tokens"] == 2900
             and parsed_trials["cache_tokens"] == 400
             and parsed_trials["output_tokens"] == 650
@@ -1008,6 +1146,18 @@ def run_controls() -> dict[str, Any]:
             and parsed_job["input_tokens"] == 15000
             and parsed_job["cache_tokens"] == 3000
             and parsed_job["output_tokens"] == 2500
+            and parsed_err_denom["total"] == 3
+            and parsed_err_denom["resolved"] == 1
+            and parsed_err_denom["headline_valid"] is True
+            and abs(parsed_err_denom["resolve_rate"] - (1.0 / 3.0)) < 1e-5
+            and parsed_err_denom["source"] == "per_trial_result_json"
+            and parsed_no_explicit["total"] == 3
+            and parsed_no_explicit["resolved"] == 1
+            and abs(parsed_no_explicit["resolve_rate"] - (1.0 / 3.0)) < 1e-5
+            and parsed_extra["headline_valid"] is False
+            and parsed_zero_comp["headline_valid"] is False
+            and parsed_empty["headline_valid"] is False
+            and "INCOMPLETE / INVALID" in render_markdown({"label": "empty", "settings": {"dataset": "d", "agent": "a", "model": "m"}, "results": parsed_empty, "baseline_comparison": None})
             and abs(base_cmp["delta_vs_baseline"] - (0.5 - PUBLISHED_MINI_SWE_AGENT_BASELINE)) < 1e-6
             and abs(ba_cmp["delta_resolve_rate"] - 0.3) < 1e-6
         )
@@ -1051,9 +1201,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Container-reachable OpenAI base URL passed to Harbor (defaults to detected Docker bridge IP or host.docker.internal)",
     )
     p.add_argument("--port", type=int, default=int(os.environ.get("INKLING_SERVE_PORT", str(DEFAULT_PORT))))
-    p.add_argument("--base-dir", type=Path, default=os.environ.get("SGLANG_TRELLIS_BASE_DIR"))
-    p.add_argument("--ckpt-dir", type=Path, default=os.environ.get("SGLANG_TRELLIS_CKPT_DIR"))
-    p.add_argument("--tq-signs", type=Path, default=os.environ.get("SGLANG_TRELLIS_TQ_SIGNS"))
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from halo.env import env_str as _env_str  # noqa: PLC0415
+
+    p.add_argument("--base-dir", type=Path, default=_env_str("SGLANG_TRELLIS_BASE_DIR"))
+    p.add_argument("--ckpt-dir", type=Path, default=_env_str("SGLANG_TRELLIS_CKPT_DIR"))
+    p.add_argument("--tq-signs", type=Path, default=_env_str("SGLANG_TRELLIS_TQ_SIGNS"))
     p.add_argument("--model-id", default=DEFAULT_MODEL_ID)
     p.add_argument("--model-prefix", default=DEFAULT_MODEL_PREFIX, help="LiteLLM provider prefix for Harbor --model")
     p.add_argument("--kv-mode", choices=("tq", "bf16"), default=DEFAULT_KV_MODE)
@@ -1078,6 +1233,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--api-key", default=os.environ.get(DEFAULT_API_KEY_ENV, DEFAULT_API_KEY))
     p.add_argument("--api-key-env", default=DEFAULT_API_KEY_ENV)
     p.add_argument("--base-url-mode", choices=("flag", "ak", "env-only"), default=DEFAULT_BASE_URL_MODE)
+    p.add_argument(
+        "--max-tokens",
+        type=int,
+        default=0,
+        help="Per-turn generation budget forwarded to Harbor agent via `--ak max_tokens=<N>` (0 = uncapped up to --max-context)",
+    )
     p.add_argument("--agent-kwarg", action="append", default=[], help="Extra `--ak key=val` passed to harbor run")
     p.add_argument("--extra-harbor-arg", action="append", default=[], help="Extra raw CLI arg passed to harbor run")
     p.add_argument("--parse-existing-jobs", type=Path, default=None, help="Parse an existing Harbor jobs dir without running Harbor")
@@ -1136,6 +1297,13 @@ def main(argv: list[str] | None = None) -> int:
         elif not args.dry_run:
             raise SystemExit("Provide --base-dir and --ckpt-dir (or --external-base-url / --parse-existing-jobs)")
 
+    effective_max_tokens = int(args.max_tokens) if int(args.max_tokens) > 0 else int(args.max_context)
+    effective_agent_kwargs = list(args.agent_kwarg)
+    if effective_max_tokens > 0 and not any(
+        kw.startswith("max_tokens=") or kw.startswith("max_completion_tokens=") for kw in effective_agent_kwargs
+    ):
+        effective_agent_kwargs.append(f"max_tokens={effective_max_tokens}")
+
     harbor_cmd = build_harbor_command(
         harbor_bin=args.harbor_bin,
         dataset=args.dataset,
@@ -1147,7 +1315,7 @@ def main(argv: list[str] | None = None) -> int:
         env_backend=args.env_backend,
         n_concurrent=args.n_concurrent,
         base_url_mode=args.base_url_mode,
-        agent_kwargs=list(args.agent_kwarg),
+        agent_kwargs=effective_agent_kwargs,
         extra_args=list(args.extra_harbor_arg),
     )
 
@@ -1244,6 +1412,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parsed = parse_harbor_results(jobs_dir)
     label = args.label or (args.ckpt_dir.resolve().name if args.ckpt_dir else args.model_id)
+    headline_valid = bool(parsed.get("headline_valid", False))
     summary: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "label": label,
@@ -1253,6 +1422,8 @@ def main(argv: list[str] | None = None) -> int:
             "model": harbor_model,
             "kv_mode": args.kv_mode,
             "max_context": args.max_context,
+            "max_tokens": args.max_tokens,
+            "effective_agent_kwargs": effective_agent_kwargs,
             "reasoning_effort": args.reasoning_effort,
             "n_concurrent": args.n_concurrent,
             "env_backend": args.env_backend,
@@ -1261,10 +1432,12 @@ def main(argv: list[str] | None = None) -> int:
             "bench_timeout_s": args.bench_timeout_s,
         },
         "results": parsed,
-        "baseline_comparison": compute_baseline_delta(parsed["resolve_rate"]),
+        "baseline_comparison": compute_baseline_delta(parsed["resolve_rate"]) if headline_valid else None,
     }
-    if args.compare is not None:
+    if args.compare is not None and headline_valid:
         before = json.loads(args.compare.read_text(encoding="utf-8"))
+        if not before.get("results", {}).get("headline_valid", True):
+            raise SystemExit(f"Refusing to compare against an incomplete/invalid prior summary: {args.compare}")
         summary["comparison"] = compute_before_after(summary, before)
 
     md = render_markdown(summary)

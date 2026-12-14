@@ -56,12 +56,19 @@ static void cpu_trellis_gemv(
   }
 }
 
-int main() {
+int main(int argc, char **argv) {
   std::mt19937 rng(42);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
 
   // 1. Verify Trellis GEMV (b=2,3,4,5) bit-exactness & GDDR6 bandwidth on REAL v945-bw-kkt files!
-  const std::string base_dir = "/mnt/nvme-corpus/inkling-runtime/cut-cache";
+  const char *env_cut_cache = std::getenv("INKLING_CUT_CACHE_DIR");
+  const std::string base_dir = (argc > 1 && argv[1][0] != '\0')
+      ? std::string(argv[1])
+      : (env_cut_cache && env_cut_cache[0] != '\0' ? std::string(env_cut_cache) : std::string());
+  if (base_dir.empty()) {
+    fprintf(stderr, "Usage: %s <cut-cache-dir> (or set INKLING_CUT_CACHE_DIR)\n", argv[0]);
+    return 2;
+  }
   const int rows = 2304, cols = 2304;
   std::vector<float> hx(cols);
   for (float &v : hx) v = dist(rng);

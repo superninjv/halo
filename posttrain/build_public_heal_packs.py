@@ -11,7 +11,7 @@ with verified, openly licensed public corpora strictly decontaminated (exact str
     records; native `Inkling-2-Mini` `generated` filtered for refusals/lecturing + canonical human
     `reference`; `--filter-clean`; rejects `strip_system_in_pack`).
   - `lean_code`: Verified public GitHub (`https://github.com/`) Lean 4 / Mathlib git repositories in
-    `/mnt/ssd2/prose-corpus/staging/lean-2026-11`, reading `.lean` blobs straight from the git object
+    `--lean-root` (or `INKLING_LEAN_ROOT`), reading `.lean` blobs straight from the git object
     store (`git --no-replace-objects ls-tree` + chunked `cat-file --batch`, zero working-tree reads!).
   - `curated_code`: Verified git `HEAD == refs/remotes/origin/HEAD` regular blobs from curated open-source
     ML/systems repos (`pytorch`, `vllm`, `sglang`, `triton`, `linux`, `llvm`, `postgresql`, `sqlite`,
@@ -60,6 +60,7 @@ from build_public_heal_data import (  # noqa: E402
     DEFAULT_CURATED_ARXIV,
     DEFAULT_CURATED_GUTENBERG,
     DEFAULT_HELD_DIR,
+    DEFAULT_MODEL_DIR,
     ExactDecontaminator,
     ensure_curated_repos,
     extract_final_assistant_text,
@@ -86,10 +87,18 @@ from heal.pack_shards import (  # noqa: E402
 
 os.umask(0o077)
 
-DEFAULT_TOKENIZER_JSON = Path("/mnt/nvme-corpus/models/Inkling-2-Mini/tokenizer.json")
-DEFAULT_BF16_SHORT_DIR = Path("/mnt/nvme-corpus/inkling-runtime/generated/bf16-32-max2048-v1")
-DEFAULT_LEAN_ROOT = Path("/mnt/ssd2/prose-corpus/staging/lean-2026-11")
-DEFAULT_NIST_PACK = Path("/mnt/ssd2/tmp_pack/defensive_nist_64k.pack")
+DEFAULT_TOKENIZER_JSON = Path(
+    os.environ.get("INKLING_TOKENIZER_JSON", str(DEFAULT_MODEL_DIR / "tokenizer.json"))
+)
+DEFAULT_BF16_SHORT_DIR = Path(
+    os.environ.get("INKLING_BF16_SHORT_DIR", str(Path.cwd() / "generated" / "bf16-32-max2048-v1"))
+)
+DEFAULT_LEAN_ROOT = Path(
+    os.environ.get("INKLING_LEAN_ROOT", str(Path.cwd() / "staging" / "lean-2026-11"))
+)
+DEFAULT_NIST_PACK = Path(
+    os.environ.get("INKLING_NIST_PACK", str(Path.cwd() / "tmp_pack" / "defensive_nist_64k.pack"))
+)
 DEFAULT_NIST_MANIFEST_SHA256 = "1c8c6c917f4ff137869a2614d04b47d4bc0e2f6b88ab21919c80acb2c0b00567"
 DEFAULT_BF16_MANIFEST_SHA256 = "97e4221ae4fd685b7d0a4d9d87554242a4a539a601f642b981115a9b94d93aa3"
 

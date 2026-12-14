@@ -46,8 +46,11 @@ from typing import Any
 SCHEMA_VERSION = 1
 EOS_TOKEN_ID = 200006
 DEFAULT_EFFORT = 0.6
-DEFAULT_MAX_NEW = 2048
+# Default uncapped to full native model context (`model_max_length` = 1,048,576, never 4K/16K/128K).
+DEFAULT_MAX_NEW = 1048576
 DEFAULT_KV_MODE = "tq"
+DEFAULT_TEMPERATURE = 0.0
+DEFAULT_TOP_P = 0.95
 DEFAULT_SEED = 20261213
 DEFAULT_PER_FAMILY = 1
 DEFAULT_SUITES = ("numeric", "writing", "fastest")
@@ -299,14 +302,45 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
-def extract_final_text(raw: str) -> str:
-    """Return ONLY the completed final `<|content_text|>` reply before `<|content_model_end_sampling|>`."""
+_CONTROL_TAG_MARKERS = ("<|message_", "<|content_", "<|end_message|>", "<|endoftext|>", "<|begin_of_text|>")
+
+
+def parse_native_completion(raw: str, finished_eos: bool) -> dict[str, Any]:
+    """Parse native Inkling chat channels and classify extraction status without erasing diagnostics.
+
+    Strict scoring text (`final_text`) is non-empty ONLY for a complete `<|message_model|><|content_text|>`
+    block terminated by `<|end_message|><|content_model_end_sampling|>` with no embedded control tags.
+    """
+    if not finished_eos:
+        tag = "<|message_model|><|content_text|>"
+        idx = raw.rfind(tag)
+        if idx >= 0:
+            partial = raw[idx + len(tag) :].split("<|end_message|>", 1)[0]
+            return {
+                "status": "length_with_final" if partial.strip() else "empty_final",
+                "final_text": "",
+                "partial_final_text": partial,
+            }
+        return {"status": "length_thinking_only", "final_text": "", "partial_final_text": ""}
+
     body, stop, tail = raw.partition("<|content_model_end_sampling|>")
     if not stop or tail or not body.endswith("<|end_message|>"):
-        return ""
+        return {"status": "malformed_final", "final_text": "", "partial_final_text": ""}
     final = body.removesuffix("<|end_message|>").rsplit("<|end_message|>", 1)[-1]
     tag = "<|message_model|><|content_text|>"
-    return final[len(tag) :] if final.startswith(tag) else ""
+    if not final.startswith(tag):
+        return {"status": "malformed_final", "final_text": "", "partial_final_text": ""}
+    text = final[len(tag) :]
+    if any(m in text for m in _CONTROL_TAG_MARKERS):
+        return {"status": "malformed_final", "final_text": "", "partial_final_text": ""}
+    if not text.strip():
+        return {"status": "empty_final", "final_text": "", "partial_final_text": ""}
+    return {"status": "ok_eos", "final_text": text, "partial_final_text": text}
+
+
+def extract_final_text(raw: str) -> str:
+    """Return ONLY the completed final `<|content_text|>` reply before `<|content_model_end_sampling|>`."""
+    return parse_native_completion(raw, finished_eos=True)["final_text"]
 
 
 def _assert_open_path(path: Path) -> Path:
@@ -1196,6 +1230,11 @@ def grade_fastest_in_sandbox(
             "instances": [],
         }
 
+    if not getattr(sandbox, "bwrap_path", None):
+        raise RuntimeError(
+            "Open SLCI `fastest` grading requires a working `bwrap` binary in RootlessBwrapSandbox "
+            "(container_nobody fallback has bwrap_path=None)."
+        )
     binary = bool(getattr(problem, "BINARY", False))
     time_limit_s = float(problem.TIME_LIMIT_S)
     output_limit = int(getattr(problem, "OUTPUT_LIMIT_BYTES", FASTEST_OUTPUT_LIMIT_BYTES))
@@ -1358,7 +1397,38 @@ def compute_open_slci_index(suites_summary: dict[str, dict[str, Any]]) -> dict[s
 
 
 def compute_comparison(current: dict[str, Any], before: dict[str, Any]) -> dict[str, Any]:
-    """Compute Before-vs-After deltas for the Open SLCI Index and every shared sub-suite."""
+    """Compute Before-vs-After deltas for the Open SLCI Index after validating comparable settings."""
+    cur_set = current.get("settings") or {}
+    bef_set = before.get("settings") or {}
+    if sorted(current.get("suites") or {}) != sorted(before.get("suites") or {}):
+        raise ValueError(
+            f"Incompatible Open SLCI suite sets: current={sorted(current.get('suites') or {})} "
+            f"vs before={sorted(before.get('suites') or {})}"
+        )
+    required_keys = ("seed", "per_family", "temperature", "top_p", "max_new", "kv_mode", "effort")
+    for key in required_keys:
+        if key not in cur_set or key not in bef_set:
+            raise ValueError(
+                f"Missing required Open SLCI comparability setting {key!r}: "
+                f"current_has={key in cur_set} before_has={key in bef_set}"
+            )
+        if cur_set[key] != bef_set[key]:
+            raise ValueError(f"Incompatible Open SLCI setting {key!r}: current={cur_set[key]} vs before={bef_set[key]}")
+    for opt_key in ("numeric_families", "fastest_problems"):
+        if cur_set.get(opt_key) != bef_set.get(opt_key):
+            raise ValueError(
+                f"Incompatible Open SLCI task filter {opt_key!r}: current={cur_set.get(opt_key)} vs before={bef_set.get(opt_key)}"
+            )
+    cur_w = (current.get("suites") or {}).get("writing") or {}
+    bef_w = (before.get("suites") or {}).get("writing") or {}
+    if (
+        cur_w.get("writing_proxy_mode")
+        and bef_w.get("writing_proxy_mode")
+        and cur_w["writing_proxy_mode"] != bef_w["writing_proxy_mode"]
+    ):
+        raise ValueError(
+            f"Incompatible Open SLCI writing calibration mode: {cur_w['writing_proxy_mode']} vs {bef_w['writing_proxy_mode']}"
+        )
     cur_idx = float(current["open_slci_index"])
     bef_idx = float(before["open_slci_index"])
     suite_deltas: dict[str, dict[str, float]] = {}
@@ -1418,7 +1488,18 @@ def render_markdown(summary: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _generate_greedy_reply(engine: Any, tok: Any, prompt: str, *, effort: float, max_new: int, kv_mode: str) -> dict[str, Any]:
+def _generate_reply(
+    engine: Any,
+    tok: Any,
+    prompt: str,
+    *,
+    effort: float,
+    max_new: int,
+    kv_mode: str,
+    temperature: float = DEFAULT_TEMPERATURE,
+    top_p: float = DEFAULT_TOP_P,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
     prompt_txt = tok.apply_chat_template(
         [{"role": "user", "content": prompt}],
         tokenize=False,
@@ -1426,18 +1507,36 @@ def _generate_greedy_reply(engine: Any, tok: Any, prompt: str, *, effort: float,
         reasoning_effort=effort,
     )
     prefix = tok.encode(prompt_txt, add_special_tokens=False)
+    eff_max_new = int(max_new) if int(max_new) > 0 else DEFAULT_MAX_NEW
     t0 = time.perf_counter()
-    ids, cache, _ = engine.generate_greedy_fast(prefix, max_new_tokens=max_new, kv_mode=kv_mode, use_graph=True)
+    if temperature <= 0.0:
+        ids, cache, _ = engine.generate_greedy_fast(prefix, max_new_tokens=eff_max_new, kv_mode=kv_mode, use_graph=True)
+        del cache
+    else:
+        seqs, _, _ = engine.generate_batch_sampled(
+            prefix,
+            num_streams=1,
+            max_new_tokens=eff_max_new,
+            kv_mode=kv_mode,
+            temperature=temperature,
+            top_p=top_p,
+            seed=seed,
+            eos_token_id=EOS_TOKEN_ID,
+            use_graph=True,
+        )
+        ids = list(seqs[0])
     wall_s = round(time.perf_counter() - t0, 4)
-    del cache
     seq = ids[: ids.index(EOS_TOKEN_ID) + 1] if EOS_TOKEN_ID in ids else ids
     finished_eos = bool(seq and seq[-1] == EOS_TOKEN_ID)
     raw = tok.decode(seq, skip_special_tokens=False, clean_up_tokenization_spaces=False)
-    final_text = extract_final_text(raw) if finished_eos else ""
+    parsed = parse_native_completion(raw, finished_eos=finished_eos)
     return {
-        "text": final_text,
+        "text": parsed["final_text"],
+        "extraction_status": parsed["status"],
+        "partial_final_chars": len(parsed["partial_final_text"]),
         "finish_reason": "eos" if finished_eos else "length",
         "tokens": len(seq),
+        "raw_token_ids": seq,
         "seconds": wall_s,
     }
 
@@ -1453,14 +1552,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--controls", action="store_true", help="Run CPU-only control checks on all enabled graders/parsers")
 
     # Box-12 checkpoint / generation options
-    p.add_argument("--base", type=Path, default=os.environ.get("SGLANG_TRELLIS_BASE_DIR"))
-    p.add_argument("--checkpoint", type=Path, default=os.environ.get("SGLANG_TRELLIS_CKPT_DIR"))
-    p.add_argument("--signs", type=Path, default=os.environ.get("SGLANG_TRELLIS_TQ_SIGNS"))
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from halo.env import env_str as _env_str  # noqa: PLC0415
+
+    p.add_argument("--base", type=Path, default=_env_str("SGLANG_TRELLIS_BASE_DIR"))
+    p.add_argument("--checkpoint", type=Path, default=_env_str("SGLANG_TRELLIS_CKPT_DIR"))
+    p.add_argument("--signs", type=Path, default=_env_str("SGLANG_TRELLIS_TQ_SIGNS"))
     p.add_argument("--out", type=Path, default=None, help="Fresh output directory for summary.json/summary.md")
     p.add_argument("--label", default=None)
     p.add_argument("--kv-mode", choices=("tq", "bf16"), default=DEFAULT_KV_MODE)
     p.add_argument("--effort", type=float, default=DEFAULT_EFFORT)
-    p.add_argument("--max-new", type=int, default=DEFAULT_MAX_NEW)
+    p.add_argument("--max-new", type=int, default=DEFAULT_MAX_NEW, help="Max new tokens per reply (default 1048576 full model context; 0 = 1048576)")
+    p.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
+    p.add_argument("--top-p", type=float, default=DEFAULT_TOP_P)
     p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p.add_argument("--per-family", type=int, default=DEFAULT_PER_FAMILY)
     p.add_argument("--numeric-families", default=None, help="Optional comma-separated calculator family subset")
@@ -1533,10 +1639,28 @@ def main(argv: list[str] | None = None) -> int:
         items = draw_numeric_items(numeric_mod, calc_mod, seed=args.seed, per_family=args.per_family, only_families=only)
         recs: list[dict[str, Any]] = []
         with (args.out / "numeric.jsonl").open("w", encoding="utf-8") as fh:
-            for item in items:
-                gen = _generate_greedy_reply(engine, tok, item["prompt"], effort=args.effort, max_new=args.max_new, kv_mode=args.kv_mode)
+            for i, item in enumerate(items):
+                gen = _generate_reply(
+                    engine,
+                    tok,
+                    item["prompt"],
+                    effort=args.effort,
+                    max_new=args.max_new,
+                    kv_mode=args.kv_mode,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    seed=args.seed + i,
+                )
                 graded = grade_numeric_reply(numeric_mod, item, gen["text"])
-                rec = {**graded, "finish_reason": gen["finish_reason"], "tokens": gen["tokens"], "seconds": gen["seconds"]}
+                rec = {
+                    **graded,
+                    "finish_reason": gen["finish_reason"],
+                    "extraction_status": gen["extraction_status"],
+                    "partial_final_chars": gen["partial_final_chars"],
+                    "tokens": gen["tokens"],
+                    "raw_token_ids": gen["raw_token_ids"],
+                    "seconds": gen["seconds"],
+                }
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 recs.append(rec)
         suites_summary["numeric"] = summarize_numeric(recs)
@@ -1549,15 +1673,38 @@ def main(argv: list[str] | None = None) -> int:
         sample_files: list[Path] = []
         fiction_texts: list[str] = []
         with (args.out / "writing.jsonl").open("w", encoding="utf-8") as fh:
-            for item in OPEN_WRITING_PROMPTS:
-                gen = _generate_greedy_reply(engine, tok, item["prompt"], effort=args.effort, max_new=args.max_new, kv_mode=args.kv_mode)
+            for i, item in enumerate(OPEN_WRITING_PROMPTS):
+                gen = _generate_reply(
+                    engine,
+                    tok,
+                    item["prompt"],
+                    effort=args.effort,
+                    max_new=args.max_new,
+                    kv_mode=args.kv_mode,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    seed=args.seed + 1000 + i,
+                )
                 out_file = wdir / f"{item['id']}.md"
                 out_file.write_text(gen["text"], encoding="utf-8")
                 sample_files.append(out_file)
                 samples.append({"id": item["id"], "text": gen["text"]})
                 if item.get("genre") == "fiction" and gen["text"].strip():
                     fiction_texts.append(gen["text"])
-                fh.write(json.dumps({"id": item["id"], "finish_reason": gen["finish_reason"], "tokens": gen["tokens"], "seconds": gen["seconds"]}) + "\n")
+                fh.write(
+                    json.dumps(
+                        {
+                            "id": item["id"],
+                            "finish_reason": gen["finish_reason"],
+                            "extraction_status": gen["extraction_status"],
+                            "partial_final_chars": gen["partial_final_chars"],
+                            "tokens": gen["tokens"],
+                            "raw_token_ids": gen["raw_token_ids"],
+                            "seconds": gen["seconds"],
+                        }
+                    )
+                    + "\n"
+                )
         w_summary = score_writing_pool(samples, patterns=patterns)
         stylo_pool_file = wdir / "_pooled_stylo_candidate.md"
         stylo_source_texts = fiction_texts if fiction_texts else [s["text"] for s in samples if s["text"].strip()]
@@ -1581,10 +1728,20 @@ def main(argv: list[str] | None = None) -> int:
         sandbox = _make_sandbox()
         fast_rows: dict[str, Any] = {}
         with (args.out / "fastest.jsonl").open("w", encoding="utf-8") as fh:
-            for pdir in problem_dirs:
+            for i, pdir in enumerate(problem_dirs):
                 prob = load_fastest_problem(slci_root, pdir)
                 prompt = build_fastest_prompt(pdir, prob)
-                gen = _generate_greedy_reply(engine, tok, prompt, effort=args.effort, max_new=args.max_new, kv_mode=args.kv_mode)
+                gen = _generate_reply(
+                    engine,
+                    tok,
+                    prompt,
+                    effort=args.effort,
+                    max_new=args.max_new,
+                    kv_mode=args.kv_mode,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    seed=args.seed + 2000 + i,
+                )
                 files = extract_workspace_files(gen["text"])
                 grade = grade_fastest_in_sandbox(
                     prob,
@@ -1593,7 +1750,16 @@ def main(argv: list[str] | None = None) -> int:
                     seed=args.seed,
                     core=pinned_core,
                 )
-                row = {"problem": pdir.name, **grade, "finish_reason": gen["finish_reason"], "tokens": gen["tokens"], "seconds": gen["seconds"]}
+                row = {
+                    "problem": pdir.name,
+                    **grade,
+                    "finish_reason": gen["finish_reason"],
+                    "extraction_status": gen["extraction_status"],
+                    "partial_final_chars": gen["partial_final_chars"],
+                    "tokens": gen["tokens"],
+                    "raw_token_ids": gen["raw_token_ids"],
+                    "seconds": gen["seconds"],
+                }
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
                 fast_rows[pdir.name] = row
         mean_fast = statistics.fmean(r["score"] for r in fast_rows.values()) if fast_rows else 0.0
@@ -1613,8 +1779,12 @@ def main(argv: list[str] | None = None) -> int:
             "kv_mode": args.kv_mode,
             "effort": args.effort,
             "max_new": args.max_new,
+            "temperature": args.temperature,
+            "top_p": args.top_p,
             "seed": args.seed,
             "per_family": args.per_family,
+            "numeric_families": sorted(x.strip() for x in args.numeric_families.split(",") if x.strip()) if args.numeric_families else None,
+            "fastest_problems": [p.name for p in fastest_explicit] if fastest_explicit else None,
         },
         **comp_idx,
         "suites": suites_summary,

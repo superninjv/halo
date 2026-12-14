@@ -8,8 +8,8 @@ Security & compatibility:
 
 Usage (after review):
   modal run posttrain/excision/modal_run_phitiny_ab.py \
-    --cal-jsonl /home/jack/projects/halocompetition/public_data/public_long1_v2/public_long1_cal.jsonl \
-    --eval-jsonl /home/jack/projects/halocompetition/public_data/public_long1_v2/public_held1_raw.jsonl
+    --cal-jsonl public_data/public_long1_v2/public_long1_cal.jsonl \
+    --eval-jsonl public_data/public_long1_v2/public_held1_raw.jsonl
 """
 
 from __future__ import annotations

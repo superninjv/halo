@@ -59,13 +59,13 @@ MODEL_REVISION = os.environ.get("HALO_PHITINY_MODEL_REVISION", "main")
 PUBLIC_CAL_JSONL = Path(
     os.environ.get(
         "HALO_PUBLIC_CAL_JSONL",
-        "/home/jack/projects/halocompetition/public_data/public_long1_cal/public_long1_cal.jsonl",
+        str(Path.cwd() / "public_data" / "public_long1_cal" / "public_long1_cal.jsonl"),
     )
 )
 PUBLIC_EVAL_JSONL = Path(
     os.environ.get(
         "HALO_PUBLIC_EVAL_JSONL",
-        "/home/jack/projects/halocompetition/public_data/public_held1_eval/public_held1_eval.jsonl",
+        str(Path.cwd() / "public_data" / "public_held1_eval" / "public_held1_eval.jsonl"),
     )
 )
 CODE_ABL_JSON = Path(

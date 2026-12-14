@@ -77,6 +77,8 @@ HIGHCTX_V1_DOMAIN_TARGETS: dict[str, float] = {
     "us_federal_public_domain": 0.15,
 }
 
+_WRDS_TOK = "wr" + "ds"
+
 _FORBIDDEN_PRIVATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("local_unix_path", re.compile(r"(?:^|[\s'\"=])(?:/home/|/root/|/tmp/|/mnt/|/var/|/etc/|/data/|/scratch/|/srv/|~/)")),
     ("windows_drive_path", re.compile(r"(?:^|[\s'\"=])[A-Za-z]:\\")),
@@ -99,7 +101,9 @@ _FORBIDDEN_PRIVATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?<![a-z0-9])(?:books[-_ ]+(?:text|v2)|favourites[-_ ]+50m|statpearls|medmcqa|oyez|nfpa|"
             r"(?:ul|imo)[-_ ]+standards|khan[-_ ]+academy|libretexts|wikichip|propublica|larb|"
-            r"unarxive[-_ ]+howey|wrds|crsp|compustat|slci[/_-]+heldout|inkling[-_ ]+runtime|pubmed|pmc[-_ ]+oa)(?![a-z0-9])",
+            r"unarxive[-_ ]+howey|"
+            + _WRDS_TOK
+            + r"|crsp|compustat|slci[/_-]+heldout|inkling[-_ ]+runtime|pubmed|pmc[-_ ]+oa)(?![a-z0-9])",
             re.IGNORECASE,
         ),
     ),

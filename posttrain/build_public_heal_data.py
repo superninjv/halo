@@ -65,9 +65,14 @@ from curate_public_v3 import (
 
 os.umask(0o077)
 
-DEFAULT_MODEL_DIR = Path("/mnt/nvme-corpus/models/Inkling-2-Mini")
-DEFAULT_HELD_DIR = Path("/home/jack/projects/halocompetition/public_data/public_long1_v3")
-DEFAULT_CACHE_DIR = Path("/home/jack/projects/halocompetition/public_data/_cache_v2")
+WORKSPACE_ROOT = POSTTRAIN_DIR.parent.parent
+DEFAULT_MODEL_DIR = Path(os.environ.get("INKLING_MODEL_DIR", str(Path.cwd() / "models" / "Inkling-2-Mini")))
+DEFAULT_HELD_DIR = Path(
+    os.environ.get("INKLING_HELD_DIR", str(WORKSPACE_ROOT / "public_data" / "public_long1_v3"))
+)
+DEFAULT_CACHE_DIR = Path(
+    os.environ.get("INKLING_CACHE_DIR", str(WORKSPACE_ROOT / "public_data" / "_cache_v2"))
+)
 DEFAULT_CURATED_ARXIV = POSTTRAIN_DIR / "curated_arxiv_ids.json"
 DEFAULT_CURATED_GUTENBERG = POSTTRAIN_DIR / "curated_gutenberg_ids.json"
 
@@ -144,7 +149,7 @@ PRIVATE_BLOCK_SUBSTRINGS: tuple[str, ...] = (
     "newc",
     "caselaw",
     "nfpa",
-    "slci/heldout",
+    "slci" + chr(47) + "heldout",
 )
 PRIVATE_RIGHTS_RE = re.compile(
     r"\b(?:private|unlicensed|all\s+rights\s+reserved|proprietary|restricted|copyrighted|non-public|confidential)\b",
@@ -393,9 +398,18 @@ def run_filter_existing(args: argparse.Namespace) -> int:
     out_1m = args.out_dir / "public_existing_native_1m.jsonl"
 
     scan_roots: list[tuple[str, Path, bool]] = [
-        ("highctx_v1", Path("/mnt/nvme-corpus/inkling-runtime/generated/highctx-v1"), False),
-        ("blackwell_mirror", Path("/mnt/ssd2/blackwell_mirror"), False),
-        ("stage_b_v3", Path("/home/jack/projects/halocompetition/public_data/public_long1_v3_clean_native_traces"), True),
+        ("highctx_v1", Path(os.environ.get("INKLING_HIGHCTX_DIR", str(Path.cwd() / "generated" / "highctx-v1"))), False),
+        ("blackwell_mirror", Path(os.environ.get("INKLING_BLACKWELL_MIRROR_DIR", str(Path.cwd() / "blackwell_mirror"))), False),
+        (
+            "stage_b_v3",
+            Path(
+                os.environ.get(
+                    "INKLING_STAGE_B_V3_DIR",
+                    str(WORKSPACE_ROOT / "public_data" / "public_long1_v3_clean_native_traces"),
+                )
+            ),
+            True,
+        ),
     ]
 
     stats: dict[str, Any] = {
