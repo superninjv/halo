@@ -1,12 +1,17 @@
 # Native 2-GPU Box-12 Trellis + TurboQuant KV (glob8_k4_v3_pk8) Full-Parameter 24.46B PipelineRL recipe.
 #
-# Launch directly via Halo CLI (zero PYTHONPATH required):
+# GPU topology: run as a SINGLE process (`--nproc 1`, the default — do NOT pass `--nproc 2`).
+# One process binds `cuda:0` to the persistent `sglang-trellis` rollout actor and `cuda:1`
+# (`learner_device: cuda:1`) to the 24.46B Box-12 learner with direct GPU1->GPU0 weight sync.
+# For single-GPU smoke tests, override `--learner-device cuda:0 --no-pipeline-rl`.
+#
+# Launch directly via Halo CLI (zero PYTHONPATH required once `sglang-trellis` is installed):
 #   halo launch grpo/box12-rlvr competition/box12_rlvr_config.yaml \
 #     --base thinkingmachines/Inkling-2-Mini \
 #     --checkpoint <box12-ckpt-dir> \
 #     --dense <box12-ckpt-dir>/dense.fit-attn-b5c-out-b5c-healed.safetensors \
 #     --tasks-dir <synoros-tasks-dir> \
-#     --atlas-path <deep_expert_atlas_3072_v4.json> \
+#     --atlas-path posttrain/excision/results_scaleup_master_atlas_v3/scaleup_master_atlas_g4.json \
 #     --out ./out_24b_rlvr
 
 signs: posttrain/trellis/sm100_engine/turboquant_kv_signs_20261201.safetensors
@@ -34,6 +39,9 @@ offload_gpu_grad_accum: true
 defer_trellis_bwd: true
 resnap_every: 4
 train_router: true
+train_controllers: false
+train_sconv: false
+train_queries: false
 lr_router: 2.0e-5
 lr_codes: 2.5e-3
 paired_biasbench: true
@@ -54,6 +62,6 @@ rlht_every: 4
 rlht_max_tokens: 8192
 save_every: 15
 save_latest_every: 5
-exclude_domains: piccosta_opt_long,slci_numeric_scaled,redstone_sim_rewrite
+exclude_domains: piccosta_opt_long,slci_numeric_scaled,redstone_sim_rewrite,v100_self_runtime
 domain_weights: biasbench_v2=3,doc_format_edu=2,prose_antislop=2,subagent_delegation=2,llm_research_eng=2,cli_terminal_variants=2,piccosta_fastest=2,competition_math=2
 require_public: true

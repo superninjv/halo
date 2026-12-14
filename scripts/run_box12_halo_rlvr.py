@@ -1316,9 +1316,9 @@ def _train(args, engine, weights, tok, rows, log):
             offload_gpu_grad_accum=bool(args.train_codes and args.offload_gpu_grad_accum),
             train_scales=True,
             train_tables=True,
-            train_controllers=True,
-            train_sconv=True,
-            train_queries=True,
+            train_controllers=args.train_controllers,
+            train_sconv=args.train_sconv,
+            train_queries=args.train_queries,
             activation_checkpointing=(args.ac_mode == "full"),
             ac_mode=args.ac_mode,
             use_fp8=args.use_fp8,
@@ -2111,6 +2111,9 @@ def _train(args, engine, weights, tok, rows, log):
                         c_allowed, c_freeze = ep_mod.resolve_allowed_experts(
                             "all_non_harm", atlas_roles=atlas_roles, protect_experts=args.router_mask
                         )
+                        # Pure-CE Constitution rehearsal has zero reference KL; keep shared recurrent/table tensors frozen
+                        # and apply AWD after stepping so long-CoT controllers/tables never destabilize.
+                        c_freeze_eff = True
                         c_aux = bridge.backward_rlht_example(
                             stage,
                             constitution_ex,
@@ -2124,7 +2127,7 @@ def _train(args, engine, weights, tok, rows, log):
                             host_optimizer=host,
                             protect_experts=args.router_mask,
                             allowed_by_layer=c_allowed,
-                            freeze_shared=c_freeze,
+                            freeze_shared=c_freeze_eff,
                         )
                         c_norm = _optimizer_step(
                             stage,
@@ -2133,12 +2136,22 @@ def _train(args, engine, weights, tok, rows, log):
                             lrs,
                             opt_steps,
                             allowed_by_layer=c_allowed,
-                            freeze_shared=c_freeze,
+                            freeze_shared=c_freeze_eff,
                             ep_mod=ep_mod,
                         )
                         if c_norm:
                             opt_steps += 1
                             norm = max(norm, c_norm)
+                            if awd is not None:
+                                awd_drift = max(
+                                    awd_drift,
+                                    awd.apply(
+                                        lr_scale=min(1.0, opt_steps / WARMUP),
+                                        allowed_by_layer=c_allowed,
+                                        freeze_shared=c_freeze_eff,
+                                        locked_experts=args.router_mask,
+                                    ),
+                                )
                         stats = {**(stats or {}), "constitution": c_aux}
                     if extra and ((i + 1) % args.rlht_every == 0):
                         # Run RLHT target in its own clean zero_grad -> mask -> guarded step so surgical
@@ -2154,6 +2167,7 @@ def _train(args, engine, weights, tok, rows, log):
                             bridge_rate=args.bridge_rate,
                             non_target_rate=args.non_target_rate,
                         )
+                        r_freeze_eff = True
                         aux = bridge.backward_rlht_example(
                             stage,
                             ex_rlht,
@@ -2166,7 +2180,7 @@ def _train(args, engine, weights, tok, rows, log):
                             protect_experts=args.router_mask,
                             allowed_by_layer=r_allowed,
                             expert_rates_by_layer=r_rates,
-                            freeze_shared=r_freeze,
+                            freeze_shared=r_freeze_eff,
                         )
                         rlht_norm = _optimizer_step(
                             stage,
@@ -2176,16 +2190,28 @@ def _train(args, engine, weights, tok, rows, log):
                             opt_steps,
                             allowed_by_layer=r_allowed,
                             expert_rates_by_layer=r_rates,
-                            freeze_shared=r_freeze,
+                            freeze_shared=r_freeze_eff,
                             ep_mod=ep_mod,
                         )
                         if rlht_norm:
                             opt_steps += 1
                             norm = max(norm, rlht_norm)
+                            if awd is not None:
+                                awd_drift = max(
+                                    awd_drift,
+                                    awd.apply(
+                                        lr_scale=min(1.0, opt_steps / WARMUP),
+                                        allowed_by_layer=r_allowed,
+                                        freeze_shared=r_freeze_eff,
+                                        locked_experts=args.router_mask,
+                                    ),
+                                )
                         stats = {**(stats or {}), "rlht": aux}
                     if exec_sft_examples and exec_sft_mod is not None and ((i + 1) % args.exec_sft_every == 0):
                         # Multi-turn Piccosta `exec` / `context` Pure-CE SFT step in its own clean zero_grad ->
                         # policy-masked backward -> guarded step (works with full-param --train-codes 24.46B).
+                        # Keep shared recurrent/table tensors frozen and apply AWD so off-policy CE cannot
+                        # destabilize long-CoT recurrence.
                         _zero_all_grads(stage, opt, host)
                         ex_sft = exec_sft_examples[((i + 1) // args.exec_sft_every - 1) % len(exec_sft_examples)]
                         sft_policy = args.exec_sft_policy if (args.exec_sft_policy and args.exec_sft_policy != "none") else "all_non_harm"
@@ -2197,6 +2223,7 @@ def _train(args, engine, weights, tok, rows, log):
                             bridge_rate=args.bridge_rate,
                             non_target_rate=args.non_target_rate,
                         )
+                        s_freeze_eff = True
                         sft_aux = exec_sft_mod.backward_multiturn_exec_ce(
                             stage,
                             ex_sft,
@@ -2210,7 +2237,7 @@ def _train(args, engine, weights, tok, rows, log):
                             protect_experts=args.router_mask,
                             allowed_by_layer=s_allowed,
                             expert_rates_by_layer=s_rates,
-                            freeze_shared=s_freeze,
+                            freeze_shared=s_freeze_eff,
                         )
                         sft_norm = _optimizer_step(
                             stage,
@@ -2220,12 +2247,22 @@ def _train(args, engine, weights, tok, rows, log):
                             opt_steps,
                             allowed_by_layer=s_allowed,
                             expert_rates_by_layer=s_rates,
-                            freeze_shared=s_freeze,
+                            freeze_shared=s_freeze_eff,
                             ep_mod=ep_mod,
                         )
                         if sft_norm:
                             opt_steps += 1
                             norm = max(norm, sft_norm)
+                            if awd is not None:
+                                awd_drift = max(
+                                    awd_drift,
+                                    awd.apply(
+                                        lr_scale=min(1.0, opt_steps / WARMUP),
+                                        allowed_by_layer=s_allowed,
+                                        freeze_shared=s_freeze_eff,
+                                        locked_experts=args.router_mask,
+                                    ),
+                                )
                         stats = {**(stats or {}), "exec_sft": sft_aux}
                     sync_ms = 0.0
                     resnap_info = None
@@ -2498,6 +2535,12 @@ def parse_args(argv=None):
     parser.add_argument("--lr-router", type=float, default=2e-5)
     parser.add_argument("--train-codes", action="store_true")
     parser.add_argument("--lr-codes", type=float, default=2.5e-3)
+    # Keep recurrent middle-cycle controllers, sconv, and attn_res queries frozen by default during RLVR:
+    # QAH already healed them to 0.0105 64K KL, and mutating 36-pass recurrent controllers in RL destabilizes
+    # long-horizon CoT (causing exact-loop collapse past 4K tokens).
+    parser.add_argument("--train-controllers", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--train-sconv", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--train-queries", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--resnap-every", type=int, default=1, help="Resnap dirty Trellis buckets every N updated rounds (default 1 = once per round, never per substep)")
     parser.add_argument("--offload-gpu-grad-accum", action="store_true", help="Accumulate 24.46B Trellis grads on dedicated learner GPU (45.6 GiB BF16) and flush via pinned async D2H once per step")
     parser.add_argument("--defer-trellis-bwd", action="store_true", help="Run Trellis STE backward once per step on GPU `_deferred_dw` (requires --train-codes and --offload-gpu-grad-accum)")
@@ -2539,7 +2582,7 @@ def parse_args(argv=None):
     parser.add_argument("--save-latest-every", type=int, default=5, help="Export & mirror rolling ckpt_latest every N rounds (0=off)")
     parser.add_argument("--start-round", type=int, default=0, help="Skip schedule indices < start_round when resuming from a saved checkpoint")
     parser.add_argument("--rollout-batch-tasks", type=int, default=1, help="Batch M tasks together through ContinuousBatchEngine (e.g. 8 -> B=64)")
-    parser.add_argument("--pipeline-rl", action="store_true", help="Non-draining async GPU0 actor / GPU1 learner PipelineRL streaming (4-5x faster)")
+    parser.add_argument("--pipeline-rl", action=argparse.BooleanOptionalAction, default=False, help="Non-draining async GPU0 actor / GPU1 learner PipelineRL streaming (4-5x faster)")
     parser.add_argument("--max-inflight-tasks", type=int, default=10, help="Max concurrent in-flight tasks in --pipeline-rl mode (bounds off-policy staleness)")
     parser.add_argument("--save-mirror-dir", type=Path, default=None, help="Optional persistent dir (e.g. bucket mount) to mirror metrics.jsonl and mid-run checkpoints")
     parser.add_argument("--hf-bucket-id", type=str, default=None, help="Optional HF bucket id (e.g. user/bucket) to mirror checkpoints directly via HfApi HTTP/Xet (bypasses FUSE)")
